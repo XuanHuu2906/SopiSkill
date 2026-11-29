@@ -876,9 +876,20 @@ export async function uploadSourceDocument(
 
 export interface SkillMastery {
   skillId: string;
+  skillKey?: string;
   title: string;
   bloomLevel: string;
   masteryScore: number;
+  proficiencyScore?: number;
+  retrievability?: number;
+  effectiveMastery?: number;
+  confidence?: number;
+  stability?: number;
+  difficulty?: number;
+  olmState?: "unseen" | "struggling" | "rusty" | "mastered" | string;
+  openMistakesCount?: number;
+  transferSimilarity?: number | null;
+  transferredFromCourseTitle?: string | null;
   method: string;
   attempts: number;
   correct: number;
@@ -903,14 +914,19 @@ export interface LearningPath {
   reviewLessonId: string | null;
   reviewDueCount: number;
   blockedBy: {
-    lessonId: string;
+    skillId?: string;
+    skillKey?: string;
     title: string;
-    prerequisites: { skillId: string; title: string; masteryScore: number; met: boolean }[];
-    reason: LearningPathReason;
+    currentMastery?: number;
+    requiredMastery?: number;
+    softWarning?: boolean;
+    lessonId?: string;
+    prerequisites?: { skillId: string; title: string; masteryScore: number; met: boolean }[];
+    reason?: LearningPathReason;
   }[];
   prerequisitesDag: {
-    nodes: { id: string; title: string; bloomLevel: string }[];
-    edges: string[][];
+    nodes: { id: string; skillKey?: string; title: string; bloomLevel: string; effectiveMastery?: number }[];
+    edges: { fromSkillKey: string; fromTitle: string; toSkillKey: string; toTitle: string; minMastery: number }[] | string[][];
   };
   // P5.2b — token server ký để báo exposure. null khi cờ tắt hoặc không có arm.
   recommendationToken?: string | null;
@@ -925,11 +941,21 @@ export interface RecommendationEventResult {
 
 export interface DueReview {
   cardId: string;
+  courseId?: string;
   lessonId: string;
+  courseTopic?: string | null;
   lessonTitle: string;
+  conceptTitle?: string | null;
+  cardKind?: string;
   dueAt: string;
   state: number;
+  retrievability?: number;
   overdueDays: number;
+  openMistakesCount?: number;
+  promptEpochDay?: number;
+  promptBlockIndex?: number;
+  misconceptionNote?: string | null;
+  promptBlock?: Record<string, unknown> | null;
 }
 
 export interface DueReviewList {
@@ -942,6 +968,11 @@ export interface ReviewGradeResult {
     cardId: string;
     lessonId: string;
     state: number;
+    stability?: number;
+    difficulty?: number;
+    reps?: number;
+    lapses?: number;
+    scheduledDays?: number;
     dueAt: string;
     lastReviewAt: string | null;
   };
@@ -949,8 +980,65 @@ export interface ReviewGradeResult {
   duplicate: boolean;
   hearts?: number;
   heartsMax?: number;
-  heartsRefilled?: boolean;
+  heartsRefilled?: boolean | number;
   heartsRefillAt?: string | null;
+}
+
+export interface ReviewSubmitResult extends ReviewGradeResult {
+  correct?: boolean;
+  inferredRating?: number;
+  mistakeResolved?: boolean;
+  solution?: Record<string, unknown> | null;
+  misconceptionCode?: string | null;
+  diagnosticHint?: string | null;
+}
+
+export interface KnowledgeMapConcept {
+  skillId: string;
+  skillKey: string;
+  title: string;
+  bloomLevel: string;
+  courseId: string;
+  courseTitle: string;
+  proficiencyScore: number;
+  retrievability: number;
+  effectiveMastery: number;
+  confidence: number;
+  stability: number;
+  olmState: "unseen" | "struggling" | "rusty" | "mastered" | string;
+  attempts: number;
+  openMistakesCount: number;
+  transferSimilarity: number | null;
+}
+
+export interface LearnerMistakeItem {
+  id: string;
+  courseId: string;
+  courseTitle: string;
+  lessonId: string;
+  lessonTitle: string;
+  conceptTitle: string | null;
+  blockIndex: number;
+  blockType: string;
+  misconceptionCode: string | null;
+  misconceptionNote: string | null;
+  errorCount: number;
+  consecutiveCorrect: number;
+  status: "open" | "resolved" | string;
+  lastSeenAt: string | null;
+}
+
+export interface KnowledgeMapOut {
+  summary: {
+    totalConcepts: number;
+    masteredCount: number;
+    rustyCount: number;
+    strugglingCount: number;
+    unseenCount: number;
+    openMistakesCount: number;
+  };
+  concepts: KnowledgeMapConcept[];
+  mistakes: LearnerMistakeItem[];
 }
 
 export function fetchCourseMastery(courseId: string): Promise<CourseMastery> {
@@ -992,6 +1080,37 @@ export function gradeReview(
     method: "POST",
     body,
   });
+}
+
+export function submitActiveRecallReview(
+  cardId: string,
+  body: {
+    answer: unknown;
+    clientReviewId: string;
+    durationMs?: number;
+    hintUsed?: boolean;
+    blockIndex?: number;
+    epochDay?: number;
+  }
+): Promise<ReviewSubmitResult> {
+  return api<ReviewSubmitResult>(`/v1/reviews/${cardId}/submit`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchKnowledgeMap(): Promise<KnowledgeMapOut> {
+  return api<KnowledgeMapOut>("/v1/me/knowledge-map");
+}
+
+export function generateRemedialLesson(
+  courseId: string,
+  unitId: string
+): Promise<{ lessonId: string; jobId: string; title: string; status: string; reused?: boolean }> {
+  return api<{ lessonId: string; jobId: string; title: string; status: string; reused?: boolean }>(
+    `/v1/courses/${courseId}/units/${unitId}/remedial`,
+    { method: "POST" }
+  );
 }
 
 export function reviewStateLabel(state: number): string {
@@ -1059,6 +1178,12 @@ export interface BlockGradeResult {
   feedback: string;
   solution: Record<string, unknown> | null;
   disputeAllowed: boolean;
+  attemptNumber?: number;
+  retryAllowed?: boolean;
+  solutionRevealed?: boolean;
+  suggestSopiWrongAnswer?: boolean;
+  misconceptionCode?: string | null;
+  diagnosticHint?: string | null;
   verdict?: "got_it" | "almost" | "not_yet";
   gradeId?: string;
   keyPoints?: string[];
@@ -1073,6 +1198,7 @@ export function gradeLessonBlock(
   body: {
     contentVersion: number;
     answer: unknown;
+    durationMs?: number;
     dispute?: boolean;
     disputeReason?: string;
   }

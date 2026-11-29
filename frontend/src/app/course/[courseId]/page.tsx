@@ -13,6 +13,7 @@ import {
   fetchCourses,
   fetchCourseSources,
   fetchLearningPath,
+  generateRemedialLesson,
   isVerifiedStatus,
   recordRecommendation,
   retryLesson,
@@ -256,6 +257,16 @@ export default function CoursePage() {
     reportedToken.current = recommendationToken;
     recordRecommendation(courseId, recommendationToken).catch(() => {});
   }, [courseId, recommendationToken]);
+
+  const [remedialNotice, setRemedialNotice] = useState<string | null>(null);
+  const remedialMut = useMutation({
+    mutationFn: (unitId: string) => generateRemedialLesson(courseId, unitId),
+    onSuccess: (res) => {
+      setRemedialNotice(`Đang tạo bài củng cố 3 phút: "${res.title}"`);
+      void queryClient.invalidateQueries({ queryKey: courseKey });
+      void queryClient.invalidateQueries({ queryKey: pathKey });
+    },
+  });
 
   if (!courseId) return <p className="muted">Thiếu courseId.</p>;
   if (authLoading) return <p className="muted">Đang kiểm tra phiên đăng nhập…</p>;
@@ -525,22 +536,48 @@ export default function CoursePage() {
                   );
                 })}
               </ol>
+              {!p50Disabled &&
+                (mastery.data?.items ?? []).some(
+                  (s) => s.olmState === "struggling" || s.olmState === "rusty" || (s.openMistakesCount ?? 0) > 0
+                ) &&
+                unit.lessons.some((l) => l.completed) && (
+                  <div style={{ marginTop: 10 }}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={remedialMut.isPending}
+                      onClick={() => remedialMut.mutate(unit.id)}
+                    >
+                      {remedialMut.isPending ? "Đang tạo bài củng cố…" : "Tạo bài củng cố 3 phút"}
+                    </Button>
+                  </div>
+                )}
             </section>
           );
         })}
       </div>
 
+      {remedialNotice && (
+        <div className="notice-box" role="status" style={{ marginBottom: 14 }}>
+          {remedialNotice}
+        </div>
+      )}
+
       {!p50Disabled && learningPath.data && learningPath.data.blockedBy.length > 0 && (
         <div className="course-nudge">
-          <span className="course-nudge-title">Cần đạt kỹ năng trước khi mở bài kế tiếp</span>
+          <span className="course-nudge-title">Gợi ý củng cố nền tảng (bài học vẫn mở tự do)</span>
           <ul className="course-nudge-list">
-            {learningPath.data.blockedBy.slice(0, 3).map((blocked) => (
-              <li key={blocked.lessonId}>
-                <strong>{blocked.title}</strong> — cần:{" "}
-                {blocked.prerequisites
-                  .filter((p) => !p.met)
-                  .map((p) => `${p.title} (${Math.round(p.masteryScore * 100)}%)`)
-                  .join(", ")}
+            {learningPath.data.blockedBy.slice(0, 3).map((blocked, idx) => (
+              <li key={blocked.skillId ?? blocked.lessonId ?? idx}>
+                <strong>{blocked.title}</strong>
+                {typeof blocked.currentMastery === "number" && typeof blocked.requiredMastery === "number"
+                  ? ` — hiện đạt ${Math.round(blocked.currentMastery * 100)}% (khuyến nghị ≥ ${Math.round(blocked.requiredMastery * 100)}%)`
+                  : (blocked.prerequisites ?? []).length > 0
+                    ? ` — cần: ${(blocked.prerequisites ?? [])
+                        .filter((p) => !p.met)
+                        .map((p) => `${p.title} (${Math.round(p.masteryScore * 100)}%)`)
+                        .join(", ")}`
+                    : ""}
               </li>
             ))}
           </ul>
@@ -559,28 +596,72 @@ export default function CoursePage() {
       )}
 
       {!p50Disabled && mastery.data && mastery.data.items.length > 0 && (
-        <details className="course-disclosure">
+        <details
+          className="course-disclosure"
+          open={mastery.data.items.some(
+            (s) => s.olmState === "struggling" || s.olmState === "rusty" || (s.openMistakesCount ?? 0) > 0
+          )}
+        >
           <summary>
-            <span>Mức nắm kỹ năng</span>
+            <span>Bản đồ năng lực &amp; Trí nhớ (Open Learner Model)</span>
             <Icon name="chevronDown" size={18} />
           </summary>
           <p className="caption">
-            Chỉ số tham khảo (rule-based, có trọng số thời gian) — không phải điểm số chính
-            thức.
+            Mô hình Beta-Binomial x FSRS-6 tách biệt <strong>Năng lực (P)</strong> và{" "}
+            <strong>Độ nhớ còn lại (R)</strong> theo đường cong quên.
           </p>
-          <ul className="course-list">
-            {mastery.data.items.map((item) => (
-              <li
-                key={item.skillId}
-                style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
-              >
-                <span style={{ flex: 1, fontSize: 15 }}>{item.title}</span>
-                <Badge tone={item.masteryScore >= item.passThreshold ? "success" : "muted"}>
-                  {Math.round(item.masteryScore * 100)}%
-                  {item.masteryScore >= item.passThreshold ? " · đạt" : " · chưa đạt"}
-                </Badge>
-              </li>
-            ))}
+          <ul className="course-list" data-testid="course-olm-list">
+            {mastery.data.items.map((item) => {
+              const prof = typeof item.proficiencyScore === "number" ? item.proficiencyScore : item.masteryScore;
+              const ret = typeof item.retrievability === "number" ? item.retrievability : 1.0;
+              const tone =
+                item.olmState === "mastered"
+                  ? "success"
+                  : item.olmState === "struggling"
+                    ? "danger"
+                    : item.olmState === "rusty"
+                      ? "accent"
+                      : "muted";
+              const stateText =
+                item.olmState === "mastered"
+                  ? "Thành thạo"
+                  : item.olmState === "struggling"
+                    ? "Cần củng cố"
+                    : item.olmState === "rusty"
+                      ? "Cần ôn (Rusty)"
+                      : "Chưa học";
+              return (
+                <li
+                  key={item.skillId}
+                  style={{ display: "grid", gap: 4, paddingBlock: 6 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ flex: 1, fontSize: 15, fontWeight: 600 }}>{item.title}</span>
+                    <Badge tone="muted">{item.bloomLevel}</Badge>
+                    <Badge tone={tone}>
+                      {Math.round(item.masteryScore * 100)}% · {stateText}
+                    </Badge>
+                  </div>
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 12 }} className="caption">
+                    <span>Năng lực P: {Math.round(prof * 100)}%</span>
+                    <span>Độ nhớ R: {Math.round(ret * 100)}%</span>
+                    {typeof item.confidence === "number" && (
+                      <span>Độ tin cậy: {Math.round(item.confidence * 100)}%</span>
+                    )}
+                    {(item.openMistakesCount ?? 0) > 0 && (
+                      <span style={{ color: "var(--ember-deep)", fontWeight: 600 }}>
+                        {item.openMistakesCount} lỗi chưa sửa
+                      </span>
+                    )}
+                    {typeof item.transferSimilarity === "number" && item.transferredFromCourseTitle && (
+                      <span>
+                        Chuyển giao {Math.round(item.transferSimilarity * 100)}% từ &ldquo;{item.transferredFromCourseTitle}&rdquo;
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </details>
       )}

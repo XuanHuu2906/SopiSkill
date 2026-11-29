@@ -187,6 +187,22 @@ class MockProvider:
                     f"Apply {topic} to structured exercises",
                 ],
                 "learnerProfile": learner_profile,
+                "concepts": [
+                    {"skillKey": "c1_def", "title": f"{topic} Core Definition", "description": f"Fundamental definition of {topic}", "bloomLevel": "remember"},
+                    {"skillKey": "c1_model", "title": f"{topic} Mental Model", "description": f"How {topic} components interact", "bloomLevel": "understand"},
+                    {"skillKey": "c2_setup", "title": f"{topic} Setup & Workflow", "description": f"Configuring {topic} workflow safely", "bloomLevel": "apply"},
+                    {"skillKey": "c2_verify", "title": f"{topic} Sanity Verification", "description": f"Verifying minimal examples in {topic}", "bloomLevel": "understand"},
+                    {"skillKey": "c3_apply", "title": f"Applying {topic} Patterns", "description": f"Solving structured tasks with {topic}", "bloomLevel": "apply"},
+                    {"skillKey": "c3_eval", "title": f"Evaluating {topic} Trade-offs", "description": f"Selecting right strategy in {topic}", "bloomLevel": "analyze"},
+                    {"skillKey": "c4_debug", "title": f"Diagnosing {topic} Pitfalls", "description": f"Spotting misconceptions in {topic}", "bloomLevel": "analyze"},
+                    {"skillKey": "c4_teach", "title": f"Synthesizing {topic} Principles", "description": f"Explaining {topic} clearly in own words", "bloomLevel": "analyze"},
+                ],
+                "prerequisites": [
+                    {"fromSkillKey": "c1_def", "toSkillKey": "c1_model", "minMastery": 0.60},
+                    {"fromSkillKey": "c1_model", "toSkillKey": "c2_setup", "minMastery": 0.65},
+                    {"fromSkillKey": "c2_setup", "toSkillKey": "c3_apply", "minMastery": 0.65},
+                    {"fromSkillKey": "c3_apply", "toSkillKey": "c4_debug", "minMastery": 0.70},
+                ],
                 "units": [
                     {
                         "title": "Foundations",
@@ -195,6 +211,10 @@ class MockProvider:
                             f"What is {topic}?",
                             f"Setting up for {topic}",
                         ],
+                        "lessons": [
+                            {"title": f"What is {topic}?", "conceptKeys": ["c1_def", "c1_model"]},
+                            {"title": f"Setting up for {topic}", "conceptKeys": ["c2_setup", "c2_verify"]},
+                        ],
                     },
                     {
                         "title": "Practice",
@@ -202,6 +222,10 @@ class MockProvider:
                         "lessonTitles": [
                             f"First exercise with {topic}",
                             f"Common pitfalls when learning {topic}",
+                        ],
+                        "lessons": [
+                            {"title": f"First exercise with {topic}", "conceptKeys": ["c3_apply", "c3_eval"]},
+                            {"title": f"Common pitfalls when learning {topic}", "conceptKeys": ["c4_debug", "c4_teach"]},
                         ],
                     },
                 ],
@@ -215,6 +239,22 @@ class MockProvider:
                     f"Áp dụng {topic} vào bài tập thực tế",
                 ],
                 "learnerProfile": learner_profile,
+                "concepts": [
+                    {"skillKey": "c1_def", "title": f"Định nghĩa cốt lõi của {topic}", "description": f"Bản chất và khái niệm nền tảng của {topic}", "bloomLevel": "remember"},
+                    {"skillKey": "c1_model", "title": f"Mô hình tư duy {topic}", "description": f"Cách các thành phần trong {topic} liên kết với nhau", "bloomLevel": "understand"},
+                    {"skillKey": "c2_setup", "title": f"Thiết lập quy trình {topic}", "description": f"Cài đặt và chuẩn bị môi trường làm việc với {topic}", "bloomLevel": "apply"},
+                    {"skillKey": "c2_verify", "title": f"Kiểm chứng ví dụ nhỏ {topic}", "description": f"Kiểm tra kết quả cơ bản của {topic}", "bloomLevel": "understand"},
+                    {"skillKey": "c3_apply", "title": f"Vận dụng {topic} vào bài tập", "description": f"Giải quyết tình huống thực hành bằng {topic}", "bloomLevel": "apply"},
+                    {"skillKey": "c3_eval", "title": f"Phân tích đánh đổi trong {topic}", "description": f"So sánh cách tiếp cận khi áp dụng {topic}", "bloomLevel": "analyze"},
+                    {"skillKey": "c4_debug", "title": f"Nhận diện lỗi sai {topic}", "description": f"Phát hiện và sửa hiểu lầm phổ biến về {topic}", "bloomLevel": "analyze"},
+                    {"skillKey": "c4_teach", "title": f"Diễn giải lại nguyên lý {topic}", "description": f"Tổng hợp và giải thích lại {topic} bằng lời của bạn", "bloomLevel": "analyze"},
+                ],
+                "prerequisites": [
+                    {"fromSkillKey": "c1_def", "toSkillKey": "c1_model", "minMastery": 0.60},
+                    {"fromSkillKey": "c1_model", "toSkillKey": "c2_setup", "minMastery": 0.65},
+                    {"fromSkillKey": "c2_setup", "toSkillKey": "c3_apply", "minMastery": 0.65},
+                    {"fromSkillKey": "c3_apply", "toSkillKey": "c4_debug", "minMastery": 0.70},
+                ],
                 "units": [
                     {
                         "title": "Nền tảng",
@@ -223,6 +263,10 @@ class MockProvider:
                             f"{topic} là gì?",
                             f"Thiết lập ban đầu với {topic}",
                         ],
+                        "lessons": [
+                            {"title": f"{topic} là gì?", "conceptKeys": ["c1_def", "c1_model"]},
+                            {"title": f"Thiết lập ban đầu với {topic}", "conceptKeys": ["c2_setup", "c2_verify"]},
+                        ],
                     },
                     {
                         "title": "Thực hành",
@@ -230,6 +274,10 @@ class MockProvider:
                         "lessonTitles": [
                             f"Bài tập đầu tiên với {topic}",
                             f"Lỗi thường gặp khi học {topic}",
+                        ],
+                        "lessons": [
+                            {"title": f"Bài tập đầu tiên với {topic}", "conceptKeys": ["c3_apply", "c3_eval"]},
+                            {"title": f"Lỗi thường gặp khi học {topic}", "conceptKeys": ["c4_debug", "c4_teach"]},
                         ],
                     },
                 ],
@@ -297,6 +345,8 @@ class MockProvider:
                     {
                         "type": "mc",
                         "format": "scenario",
+                        "conceptKey": "c1_def",
+                        "cognitiveLevel": "understand",
                         "question": f"Which statement best describes the focus of {lesson_title}?",
                         "options": [
                             f"Understanding core principles of {topic}",
@@ -308,20 +358,30 @@ class MockProvider:
                             "Skipping foundations usually leads to subtle bugs when tasks get harder.",
                             "Unrelated trivia will not help you apply the concept in practice.",
                         ],
+                        "distractorDiagnostics": [
+                            {"optionIndex": 1, "misconceptionCode": "SKIP_FOUNDATION", "hint": "Consider why skipping early principles causes fragile reasoning later."},
+                            {"optionIndex": 2, "misconceptionCode": "ROTE_MEMORIZATION", "hint": "Isolated trivia cannot transfer to unfamiliar problems — look for core principles."},
+                        ],
                         "answerIndex": 0,
                     },
                     {
                         "type": "blank",
+                        "conceptKey": "c1_def",
+                        "cognitiveLevel": "remember",
                         "sentence": "The main subject studied in this lesson is ____.",
                         "answer": topic,
                     },
                     {
                         "type": "order",
+                        "conceptKey": "c1_model",
+                        "cognitiveLevel": "apply",
                         "prompt": f"Arrange the workflow for practicing {topic} in order.",
                         "items": ["Read core concept", "Run small example", "Verify output"],
                     },
                     {
                         "type": "match",
+                        "conceptKey": "c1_model",
+                        "cognitiveLevel": "understand",
                         "prompt": f"Match each concept in {topic} with its role.",
                         "pairs": [
                             ["Concept", "Explains why it works"],
@@ -331,6 +391,8 @@ class MockProvider:
                     {
                         "type": "short",
                         "format": "explain",
+                        "conceptKey": "c1_model",
+                        "cognitiveLevel": "analyze",
                         "question": f"In one short phrase, name the topic covered in {lesson_title}.",
                         "acceptedAnswers": [topic],
                         "keyPoints": [topic],
@@ -378,6 +440,8 @@ class MockProvider:
                     {
                         "type": "mc",
                         "format": "scenario",
+                        "conceptKey": "c1_def",
+                        "cognitiveLevel": "understand",
                         "question": f"Phát biểu nào mô tả đúng nhất trọng tâm của {lesson_title}?",
                         "options": [
                             f"Hiểu nguyên lý cốt lõi của {topic}",
@@ -389,20 +453,30 @@ class MockProvider:
                             "Bỏ qua nền tảng dễ dẫn tới lỗi khó phát hiện khi áp dụng thực tế.",
                             "Học thuộc lòng chi tiết rời rạc không tạo ra khả năng vận dụng.",
                         ],
+                        "distractorDiagnostics": [
+                            {"optionIndex": 1, "misconceptionCode": "SKIP_FOUNDATION", "hint": "Hãy nghĩ xem vì sao bỏ qua nguyên lý ban đầu dễ gây hổng kiến thức về sau."},
+                            {"optionIndex": 2, "misconceptionCode": "ROTE_MEMORIZATION", "hint": "Ghi nhớ máy móc các chi tiết rời rạc chưa phản ánh hiểu bản chất."},
+                        ],
                         "answerIndex": 0,
                     },
                     {
                         "type": "blank",
+                        "conceptKey": "c1_def",
+                        "cognitiveLevel": "remember",
                         "sentence": "Chủ đề trọng tâm trong bài học này là ____.",
                         "answer": topic,
                     },
                     {
                         "type": "order",
+                        "conceptKey": "c1_model",
+                        "cognitiveLevel": "apply",
                         "prompt": f"Sắp xếp đúng thứ tự thực hành {topic}.",
                         "items": ["Đọc khái niệm chính", "Chạy ví dụ nhỏ", "Kiểm chứng kết quả"],
                     },
                     {
                         "type": "match",
+                        "conceptKey": "c1_model",
+                        "cognitiveLevel": "understand",
                         "prompt": f"Nối từng yếu tố trong {topic} với vai trò tương ứng.",
                         "pairs": [
                             ["Khái niệm", "Giải thích bản chất hoạt động"],
@@ -412,6 +486,8 @@ class MockProvider:
                     {
                         "type": "short",
                         "format": "explain",
+                        "conceptKey": "c1_model",
+                        "cognitiveLevel": "analyze",
                         "question": f"Hãy nêu ngắn gọn tên chủ đề chính của bài {lesson_title}.",
                         "acceptedAnswers": [topic],
                         "keyPoints": [topic],
@@ -1023,7 +1099,10 @@ class OpenAICompatibleProvider:
             "'Nền tảng', 'Thực hành', 'X là gì?', 'Thiết lập ban đầu', 'Bài tập đầu tiên', or 'Lỗi thường gặp').\n"
             "- If `currentLevel` is `intermediate` or `advanced`, skip introductory boilerplate and focus on deeper "
             "mechanics, proofs/analysis, optimization, edge cases, and real-world applications aligned with `goal`.\n"
-            "- Include 3 to 5 concrete, measurable `outcomes` in `proposal.outcomes`."
+            "- Include 3 to 5 concrete, measurable `outcomes` in `proposal.outcomes`.\n"
+            "- Include a fine-grained Q-Matrix in `proposal.concepts` (2 to 3 distinct atomic concepts per lesson, "
+            "each with `skillKey`, `title`, `description`, `bloomLevel` in `remember|understand|apply|analyze`), map each "
+            "lesson's `conceptKeys`, and specify acyclic prerequisite edges in `proposal.prerequisites` (`fromSkillKey` -> `toSkillKey`)."
         )
         msgs: list[dict[str, Any]] = [
             {"role": "system", "content": sys_p},
@@ -1105,6 +1184,11 @@ class OpenAICompatibleProvider:
             "- `short`: {\"type\":\"short\", \"format\":\"explain\", \"question\":str, \"acceptedAnswers\":[str, ...], \"keyPoints\":[str, ...]} (`acceptedAnswers` non-empty)\n"
             "- `speed`: {\"type\":\"speed\", \"prompt\":str, \"timeLimitSeconds\":60, \"items\":[{\"prompt\":str, \"choices\":[str, str], \"answerIndex\":0}, ...]} (>=2 items)\n"
             "- `recap`: {\"type\":\"recap\", \"title\":str, \"points\":[str, ...]} (`points` non-empty)\n"
+            "For EVERY gradable practice block (`mc`, `blank`, `order`, `match`, `short`, `speed`), include `"
+            "\"conceptKey\"` and `\"cognitiveLevel\"` (`remember|understand|apply|analyze`). For `mc`, also include "
+            "`\"distractorDiagnostics\":[{\"optionIndex\":int, \"misconceptionCode\":str, \"hint\":str}]` on wrong options "
+            "(each diagnostic hint explains the bug in thinking WITHOUT revealing the answer!). Include at least one "
+            "Feynman Teach-Back `short` prompt asking the learner to explain a concept in simple words.\n"
             "Inside `teach.paragraphs`, use KaTeX `$...$` / `$$...$$` for math and backticks `` `code` `` for code tokens. "
             "For optional `teach.figure`, use one kind: `formula` (`latex`), `code` (`language`, `code`, optional `highlightLines`), "
             "`plot` (`functions:[{expr, label}]`, `xRange`, `yRange`), `diagram` (`layout` in `flow|timeline|branch|cycle|stack|split|hub`, `nodes:[{id,label}]`, optional `edges:[{from,to}]`), `table` (`headers`, `rows`), or `visual` (`items`). "

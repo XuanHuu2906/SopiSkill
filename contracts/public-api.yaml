@@ -1585,6 +1585,55 @@ paths:
         CsrfHeaderAuth: []
       - BearerAuth: []
         CsrfHeaderAuth: []
+  /v1/reviews/{card_id}/submit:
+    post:
+      summary: Submit Active Recall Review (Objective FSRS-6 & Mastery Update)
+      operationId: submit_active_recall_review_v1_reviews__card_id__submit_post
+      parameters:
+      - name: card_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Graded Active Recall response with objective FSRS-6 rating 1..4 and conditional heart refill
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
+  /v1/me/knowledge-map:
+    get:
+      summary: Global Cross-Course Open Learner Model Knowledge Map & Mistake Notebook
+      operationId: get_knowledge_map_v1_me_knowledge_map_get
+      responses:
+        '200':
+          description: Aggregated concept proficiency, FSRS-6 retrievability, OLM states, and learner mistakes
+      security:
+      - AccessCookieAuth: []
+      - BearerAuth: []
+  /v1/courses/{course_id}/units/{unit_id}/remedial:
+    post:
+      summary: Generate On-Demand 3-Minute Remedial Lesson for Weak Concepts
+      operationId: generate_remedial_lesson_v1_courses__course_id__units__unit_id__remedial_post
+      parameters:
+      - name: course_id
+        in: path
+        required: true
+        schema: { type: string }
+      - name: unit_id
+        in: path
+        required: true
+        schema: { type: string }
+      responses:
+        '200':
+          description: Enqueued or reused 3-minute remedial lesson job
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
   /v1/sources:
     post:
       tags:

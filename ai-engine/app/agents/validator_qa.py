@@ -153,6 +153,20 @@ def run_static_qa(lesson: dict[str, Any]) -> QaReport:
                         details=f"MC block {idx} has invalid answerIndex={ans_idx}.",
                     )
                 )
+            elif isinstance(block.get("distractorDiagnostics"), list):
+                for d_item in block.get("distractorDiagnostics") or []:
+                    if not isinstance(d_item, dict):
+                        continue
+                    d_idx = d_item.get("optionIndex")
+                    if d_idx == ans_idx:
+                        flags.append(
+                            _flag(
+                                block_index=idx,
+                                code="ambiguous",
+                                rule="DISTRACTOR_DIAGNOSTIC_ON_ANSWER",
+                                details=f"MC block {idx} distractorDiagnostics points at correct answerIndex={ans_idx}.",
+                            )
+                        )
             total_words += 20
         elif btype == "blank":
             sentence = str(block.get("sentence") or "").casefold()

@@ -136,6 +136,7 @@ class TutorStreamInternalRequest(BaseModel):
     lessonContext: TutorLessonContext | None = None
     unitContext: dict[str, Any] | None = None
     proposalContext: dict[str, Any] | None = None
+    diagnosticContext: dict[str, Any] | None = None
     sourceBrief: dict[str, Any] | None = None
     sourceIds: list[str] | None = None
     delayMs: int = Field(default=0, ge=0, le=2000)
@@ -257,3 +258,40 @@ class ReelCompileResponse(BaseModel):
 
 class ReelAudioDeleteResponse(BaseModel):
     deletedObjects: int = Field(ge=0)
+
+
+class ConceptIndexItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    skillId: str = Field(min_length=1, max_length=64)
+    skillKey: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=240)
+    description: str = Field(default="", max_length=600)
+    bloomLevel: str = Field(default="understand", max_length=24)
+    proficiency: float = Field(default=0.4, ge=0.0, le=1.0)
+    stability: float = Field(default=1.0, ge=0.1, le=365.0)
+
+
+class ConceptIndexMatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    userId: str = Field(min_length=1, max_length=64)
+    courseId: str = Field(min_length=1, max_length=64)
+    courseTitle: str = Field(default="", max_length=240)
+    minSimilarity: float = Field(default=0.82, ge=0.5, le=0.99)
+    concepts: list[ConceptIndexItem] = Field(default_factory=list, max_length=100)
+
+
+class ConceptTransferMatch(BaseModel):
+    skillKey: str
+    matchedSkillId: str
+    matchedCourseId: str
+    matchedCourseTitle: str = ""
+    similarity: float
+    transferredProficiency: float
+    transferredStability: float
+
+
+class ConceptIndexMatchResponse(BaseModel):
+    indexedCount: int = Field(ge=0)
+    matches: list[ConceptTransferMatch] = Field(default_factory=list)

@@ -66,3 +66,17 @@ Choice: <explicit user decision>
 Consequences: <schema/api/rollout/tests>
 Evidence: <issue/PR/commit/log>
 ```
+
+---
+
+### `DEC-030`: Phase 11 Neuro-Symbolic Adaptive ITS (Beta-Binomial × FSRS-6, 2-Try Hint, Active Recall & Cross-Course Vector Transfer)
+- **Date / reviewer:** 2026-11-29, Owner (`/grill-me` approved `plans/implementation_plan.md`)
+- **Status:** ACCEPTED & IMPLEMENTED
+- **Context:** Hệ thống cũ chỉ dùng 1 skill/bài + EWMA trên `final_correct` + tự chấm `Again/Hard/Good/Easy` trên `/review`, dễ bị nhiễu bởi click đoán nhanh (`<2s`) và thử-sai đến khi mở đáp án.
+- **Options:**
+  1. Giữ rule-based EWMA + tự đánh giá chủ quan.
+  2. Chuyển sang Deep Knowledge Tracing (cần hàng chục nghìn log học viên trước khi khái quát tốt).
+  3. Neuro-Symbolic Adaptive ITS: Beta-Binomial có trọng số Bloom (`0.8..1.5`) × FSRS-6 DSR (`w20=0.50`) + Clean Telemetry `y_eff` + 2-Try Graduated Hint + Active Recall 100% + Cross-Course `pgvector` Transfer (`cosine >= 0.82`) + Soft Prerequisite DAG.
+- **Choice:** Chọn phương án **3**. Giữ full XP khi làm lại để không mất động lực, tách hoàn toàn XP khỏi Mastery (`y_eff = 0.0` khi đã xem đáp án, `<= 0.50` nếu `<2000ms`), hồi `+1` tim chỉ khi trả lời Active Recall đúng, và luôn giữ Soft DAG (không hard-lock bài học).
+- **Consequences:** Flyway `V9`, Alembic `0004_learner_concept_vectors`, thêm `POST /v1/reviews/{cardId}/submit`, `GET /v1/me/knowledge-map`, `POST /v1/courses/{courseId}/units/{unitId}/remedial`, `POST /internal/concepts/index-and-match`.
+- **Evidence:** `core-api` 25/25 tests (`Phase11AdaptiveItsTest`), `ai-engine` 76 passed pytest, `eval_adaptive_its.py` (`docs/phase11-ablation-benchmark-report.md`), Playwright E2E Scenario #13 (`0` `axe-core` violations).

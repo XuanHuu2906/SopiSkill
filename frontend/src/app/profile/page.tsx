@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { fetchCourses, fetchMeProfile } from "@/lib/api";
+import { fetchCourses, fetchKnowledgeMap, fetchMeProfile } from "@/lib/api";
 import { useRequireAuth, useSessionQueryKey } from "../providers";
 import { Badge } from "@/components/ui/Badge";
 import { ButtonLink } from "@/components/ui/Button";
@@ -23,6 +23,7 @@ export default function ProfilePage() {
   const { user, isAuthenticated, isLoading: authLoading } = useRequireAuth();
   const profileKey = useSessionQueryKey("me-profile");
   const coursesKey = useSessionQueryKey("courses", { limit: 20 });
+  const knowledgeKey = useSessionQueryKey("me-knowledge-map");
 
   const profile = useQuery({
     queryKey: profileKey,
@@ -34,6 +35,13 @@ export default function ProfilePage() {
     queryKey: coursesKey,
     enabled: isAuthenticated,
     queryFn: () => fetchCourses(20, 0),
+  });
+
+  const knowledgeMap = useQuery({
+    queryKey: knowledgeKey,
+    enabled: isAuthenticated,
+    queryFn: fetchKnowledgeMap,
+    retry: false,
   });
 
   if (authLoading) return <p className="muted">Đang kiểm tra phiên đăng nhập…</p>;
@@ -202,6 +210,83 @@ export default function ProfilePage() {
           </div>
         )}
       </section>
+
+      {knowledgeMap.data && (knowledgeMap.data.concepts.length > 0 || knowledgeMap.data.mistakes.length > 0) && (
+        <section aria-labelledby="profile-olm-heading" style={{ marginTop: 28 }}>
+          <div className="section-head">
+            <h2 id="profile-olm-heading" className="section-title">
+              Bản đồ Tri thức Liên môn (OLM)
+            </h2>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <Badge tone="success">{knowledgeMap.data.summary.masteredCount} thành thạo</Badge>
+              {knowledgeMap.data.summary.rustyCount > 0 && (
+                <Badge tone="accent">{knowledgeMap.data.summary.rustyCount} cần ôn</Badge>
+              )}
+              {knowledgeMap.data.summary.strugglingCount > 0 && (
+                <Badge tone="danger">{knowledgeMap.data.summary.strugglingCount} yếu</Badge>
+              )}
+            </div>
+          </div>
+
+          {knowledgeMap.data.concepts.length > 0 && (
+            <Card data-testid="profile-knowledge-map">
+              <ul className="unit-breakdown-list">
+                {knowledgeMap.data.concepts.slice(0, 12).map((c) => {
+                  const tone =
+                    c.olmState === "mastered"
+                      ? "success"
+                      : c.olmState === "struggling"
+                        ? "danger"
+                        : c.olmState === "rusty"
+                          ? "accent"
+                          : "muted";
+                  return (
+                    <li key={c.skillId} className="unit-breakdown-row">
+                      <div>
+                        <div style={{ fontWeight: 600 }}>{c.title}</div>
+                        <div className="caption">
+                          {c.courseTitle} · P={Math.round(c.proficiencyScore * 100)}% · R={Math.round(c.retrievability * 100)}%
+                        </div>
+                      </div>
+                      <Badge tone={tone}>{Math.round(c.effectiveMastery * 100)}%</Badge>
+                    </li>
+                  );
+                })}
+              </ul>
+            </Card>
+          )}
+
+          {knowledgeMap.data.mistakes.filter((m) => m.status === "open").length > 0 && (
+            <Card variant="tint" style={{ marginTop: 14 }} data-testid="profile-mistake-notebook">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
+                <h3 style={{ margin: 0, fontSize: 16 }}>
+                  Sổ lỗi sai đang mở ({knowledgeMap.data.summary.openMistakesCount})
+                </h3>
+                <ButtonLink href="/review" variant="secondary" size="sm">
+                  Ôn sửa lỗi ngay
+                </ButtonLink>
+              </div>
+              <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 8 }}>
+                {knowledgeMap.data.mistakes
+                  .filter((m) => m.status === "open")
+                  .slice(0, 8)
+                  .map((m) => (
+                    <li key={m.id} style={{ fontSize: 14 }}>
+                      <Link className="link" href={`/lesson/${m.lessonId}`}>
+                        <strong>{m.lessonTitle}</strong>
+                      </Link>
+                      {" · "}
+                      {m.conceptTitle || m.blockType} ({m.errorCount} lần sai · {m.consecutiveCorrect}/2 lần đúng lại)
+                      {m.misconceptionNote && (
+                        <div className="caption">{m.misconceptionNote}</div>
+                      )}
+                    </li>
+                  ))}
+              </ul>
+            </Card>
+          )}
+        </section>
+      )}
 
       <section className="list-group" aria-label="Lối tắt tài khoản">
         <span className="list-group-title">Quản lý học tập</span>

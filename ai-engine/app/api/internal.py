@@ -22,6 +22,9 @@ from app.rag.embedding import EmbeddingConfigError
 from app.rag.repository import RagRepository
 from app.rag.storage import SourceStorageError, get_source_storage
 from app.schemas.internal import (
+    ConceptIndexMatchRequest,
+    ConceptIndexMatchResponse,
+    ConceptTransferMatch,
     GradeShortRequest,
     GradeShortResponse,
     InterviewEvaluateRequest,
@@ -330,3 +333,33 @@ async def delete_course_reel_audio(course_id: str) -> ReelAudioDeleteResponse:
     storage = get_source_storage()
     deleted = await storage.delete_prefix(f"reels-audio/{course_id}/")
     return ReelAudioDeleteResponse(deletedObjects=deleted)
+
+
+@router.post("/concepts/index-and-match", response_model=ConceptIndexMatchResponse)
+async def index_and_match_concepts(
+    body: ConceptIndexMatchRequest,
+    db: AsyncSession = Depends(get_db),
+) -> ConceptIndexMatchResponse:
+    rag_repo = _get_rag_repo_or_503()
+    concepts_payload = [
+        {
+            "skill_id": c.skillId,
+            "skill_key": c.skillKey,
+            "title": c.title,
+            "description": c.description,
+            "bloom_level": c.bloomLevel,
+            "proficiency": c.proficiency,
+            "stability": c.stability,
+        }
+        for c in body.concepts
+    ]
+    raw_matches = await rag_repo.upsert_and_match_concepts(
+        db,
+        user_id=body.userId,
+        course_id=body.courseId,
+        course_title=body.courseTitle,
+        concepts=concepts_payload,
+        min_similarity=body.minSimilarity,
+    )
+    matches = [ConceptTransferMatch(**m) for m in raw_matches]
+    return ConceptIndexMatchResponse(indexedCount=len(concepts_payload), matches=matches)

@@ -48,6 +48,8 @@ public class PublicBlockProjector {
             List<String> matchedKeyPoints
     ) {}
 
+    public record DiagnosticHint(String misconceptionCode, String diagnosticHint) {}
+
     private final byte[] shuffleKey;
 
     public PublicBlockProjector(SopiProperties props) {
@@ -669,5 +671,134 @@ public class PublicBlockProjector {
             }
         }
         return pairs;
+    }
+
+    public String extractConceptKey(Map<String, Object> block) {
+        if (block == null) return null;
+        Object raw = block.get("conceptKey");
+        if (raw == null) return null;
+        String s = String.valueOf(raw).trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    public String extractCognitiveLevel(Map<String, Object> block) {
+        if (block == null) return "understand";
+        Object raw = block.get("cognitiveLevel");
+        if (raw != null && !String.valueOf(raw).isBlank()) {
+            return String.valueOf(raw).trim().toLowerCase(Locale.ROOT);
+        }
+        String type = String.valueOf(block.getOrDefault("type", ""));
+        String format = String.valueOf(block.getOrDefault("format", ""));
+        if ("scenario".equals(format) || "spot".equals(format) || "short".equals(type)) {
+            return "apply";
+        }
+        if ("order".equals(type) || "match".equals(type)) {
+            return "understand";
+        }
+        return "understand";
+    }
+
+    public DiagnosticHint extractDiagnosticHint(Map<String, Object> block, Object answer) {
+        if (block == null) {
+            return new DiagnosticHint("CONCEPT_GAP", "Hãy đọc lại phần bài giảng và đối chiếu từng bước.");
+        }
+        String btype = String.valueOf(block.getOrDefault("type", ""));
+        if (block.get("distractorDiagnostics") instanceof List<?> rawDiags) {
+            for (Object item : rawDiags) {
+                if (!(item instanceof Map<?, ?> m)) continue;
+                if ("mc".equals(btype) && answer instanceof Number num && !(answer instanceof Boolean)) {
+                    if (m.get("optionIndex") instanceof Number optIdx && optIdx.intValue() == num.intValue()) {
+                        String code = m.get("misconceptionCode") != null
+                                ? String.valueOf(m.get("misconceptionCode"))
+                                : "MC_DISTRACTOR_" + num.intValue();
+                        String hint = m.get("diagnosticHint") != null
+                                ? String.valueOf(m.get("diagnosticHint"))
+                                : (m.get("hint") != null
+                                        ? String.valueOf(m.get("hint"))
+                                        : "Hãy xem lại định nghĩa cốt lõi trong bài giảng trước khi chọn lại.");
+                        return new DiagnosticHint(code, hint);
+                    }
+                } else if (("blank".equals(btype) || "short".equals(btype)) && answer != null) {
+                    String givenText = answer instanceof List<?> list
+                            ? list.stream().map(String::valueOf).reduce((a, b) -> a + " " + b).orElse("")
+                            : String.valueOf(answer);
+                    String wrongTerm = m.get("wrongTerm") == null ? "" : String.valueOf(m.get("wrongTerm"));
+                    if (!wrongTerm.isBlank() && normalizeSimple(givenText).contains(normalizeSimple(wrongTerm))) {
+                        String code = m.get("misconceptionCode") != null
+                                ? String.valueOf(m.get("misconceptionCode"))
+                                : "TERM_CONFUSION";
+                        String hint = m.get("diagnosticHint") != null
+                                ? String.valueOf(m.get("diagnosticHint"))
+                                : (m.get("hint") != null
+                                        ? String.valueOf(m.get("hint"))
+                                        : "Thuật ngữ bạn vừa nhập dễ nhầm với khái niệm gần nghĩa — hãy kiểm tra lại vai trò của nó.");
+                        return new DiagnosticHint(code, hint);
+                    }
+                }
+            }
+        }
+        String outcome = selectedOutcomeFor(block, answer);
+        String defaultCode = block.get("misconceptionCode") != null
+                ? String.valueOf(block.get("misconceptionCode"))
+                : "CONCEPT_GAP_" + btype.toUpperCase(Locale.ROOT);
+        if (outcome != null) {
+            return new DiagnosticHint(defaultCode, outcome);
+        }
+        String hint = switch (btype) {
+            case "mc" -> "Hãy loại trừ các phương án đi ngược lại nguyên lý chính trong bài giảng.";
+            case "blank" -> "Chú ý ngữ cảnh trước và sau chỗ trống để chọn đúng từ khóa khái niệm.";
+            case "order" -> "Kiểm tra lại bước tiền điều kiện nào phải xảy ra trước bước kế tiếp.";
+            case "match" -> "Đối chiếu định nghĩa của từng khái niệm bên trái với vai trò tương ứng bên phải.";
+            case "short" -> "Thử nêu rõ cơ chế hoặc điều kiện cốt lõi thay vì chỉ mô tả chung.";
+            default -> "Hãy xem lại gợi ý trong bài giảng rồi thử lại lần nữa.";
+        };
+        return new DiagnosticHint(defaultCode, hint);
+    }
+
+    /**
+     * Projects a gradable block for Active Recall review with a daily-rotated deterministic shuffle
+     * (including `mc` options so learners cannot memorize option positions A/B/C/D).
+     * Never exposes answer keys.
+     */
+    public Map<String, Object> toReviewPromptBlock(UUID cardId, long epochDay, Map<String, Object> block) {
+        int daySalt = (int) Math.floorMod(epochDay, 1_000_000_000L);
+        String type = String.valueOf(block.getOrDefault("type", ""));
+        if ("mc".equals(type)) {
+            Map<String, Object> pub = toPublicBlock(cardId, daySalt, 777, block, null);
+            List<String> origOptions = toStringList(block.get("options"));
+            if (origOptions.size() >= 2) {
+                List<Integer> origIdx = new ArrayList<>(origOptions.size());
+                for (int i = 0; i < origOptions.size(); i++) origIdx.add(i);
+                List<Integer> shufIdx = shuffled(origIdx, cardId, daySalt, 777);
+                List<String> shufOptions = shufIdx.stream().map(origOptions::get).toList();
+                pub.put("options", shufOptions);
+            }
+            return pub;
+        }
+        return toPublicBlock(cardId, daySalt, 777, block, null);
+    }
+
+    public boolean gradeReviewBlock(UUID cardId, long epochDay, Map<String, Object> block, Object answer) {
+        int daySalt = (int) Math.floorMod(epochDay, 1_000_000_000L);
+        String type = String.valueOf(block.getOrDefault("type", ""));
+        if ("mc".equals(type)) {
+            if (answer instanceof Boolean || !(answer instanceof Number num)) {
+                return false;
+            }
+            List<String> origOptions = toStringList(block.get("options"));
+            if (origOptions.size() < 2) {
+                return gradeMc(block, answer);
+            }
+            List<Integer> origIdx = new ArrayList<>(origOptions.size());
+            for (int i = 0; i < origOptions.size(); i++) origIdx.add(i);
+            List<Integer> shufIdx = shuffled(origIdx, cardId, daySalt, 777);
+            int chosenDisplayIdx = num.intValue();
+            if (chosenDisplayIdx < 0 || chosenDisplayIdx >= shufIdx.size()) {
+                return false;
+            }
+            int mappedOrigIdx = shufIdx.get(chosenDisplayIdx);
+            return gradeMc(block, mappedOrigIdx);
+        }
+        return gradeBlock(cardId, daySalt, 777, block, answer);
     }
 }

@@ -417,6 +417,12 @@ class RagRepository:
             else text("DELETE FROM document_chunks WHERE owner_id = :owner_id")
         )
         res = await db.execute(stmt, {"owner_id": owner_id})
+        lcv_stmt = (
+            text("DELETE FROM rag.learner_concept_vectors WHERE user_id = :owner_id")
+            if dialect == "postgresql"
+            else text("DELETE FROM learner_concept_vectors WHERE user_id = :owner_id")
+        )
+        await db.execute(lcv_stmt, {"owner_id": owner_id})
         await db.commit()
         return int(res.rowcount or 0)
 
@@ -428,6 +434,12 @@ class RagRepository:
             else text("DELETE FROM document_chunks WHERE course_id = :course_id")
         )
         res = await db.execute(stmt, {"course_id": course_id})
+        lcv_stmt = (
+            text("DELETE FROM rag.learner_concept_vectors WHERE course_id = :course_id")
+            if dialect == "postgresql"
+            else text("DELETE FROM learner_concept_vectors WHERE course_id = :course_id")
+        )
+        await db.execute(lcv_stmt, {"course_id": course_id})
         await db.commit()
         return int(res.rowcount or 0)
 
@@ -654,3 +666,175 @@ class RagRepository:
             if r["owner_id"] in owners:
                 return dict(r)
         return None
+
+    async def upsert_and_match_concepts(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: str,
+        course_id: str,
+        course_title: str,
+        concepts: list[dict],
+        min_similarity: float = 0.82,
+    ) -> list[dict]:
+        """Index user's concepts into `rag.learner_concept_vectors` and match prior courses >= `min_similarity`."""
+        if not concepts:
+            return []
+
+        texts = [
+            f"{_sanitize_pg_text(str(c.get('title') or ''))}. {_sanitize_pg_text(str(c.get('description') or ''))}".strip()
+            for c in concepts
+        ]
+        vectors = await self._embedder.embed_documents(texts)
+        dialect = db.bind.dialect.name if db.bind is not None else "sqlite"
+        matches: list[dict] = []
+
+        if dialect == "postgresql":
+            for c, vec in zip(concepts, vectors):
+                vlit = _pgvector_literal(vec)
+                prior = await db.execute(
+                    text(
+                        """
+                        SELECT skill_id, course_id, course_title, proficiency, stability,
+                               (1.0 - (embedding <=> CAST(:qvec AS vector))) AS similarity
+                        FROM rag.learner_concept_vectors
+                        WHERE user_id = :user_id
+                          AND course_id <> :course_id
+                        ORDER BY embedding <=> CAST(:qvec AS vector) ASC
+                        LIMIT 1
+                        """
+                    ),
+                    {"user_id": user_id, "course_id": course_id, "qvec": vlit},
+                )
+                hit = prior.mappings().first()
+                if hit is not None and float(hit["similarity"]) >= min_similarity:
+                    matches.append(
+                        {
+                            "skillKey": c["skill_key"],
+                            "matchedSkillId": hit["skill_id"],
+                            "matchedCourseId": hit["course_id"],
+                            "matchedCourseTitle": hit["course_title"] or "",
+                            "similarity": round(float(hit["similarity"]), 4),
+                            "transferredProficiency": round(float(hit["proficiency"]), 4),
+                            "transferredStability": round(float(hit["stability"]), 4),
+                        }
+                    )
+
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO rag.learner_concept_vectors (
+                            id, user_id, course_id, course_title, skill_id, skill_key,
+                            concept_title, concept_summary, bloom_level, proficiency, stability,
+                            embedding, updated_at
+                        ) VALUES (
+                            :id, :user_id, :course_id, :course_title, :skill_id, :skill_key,
+                            :concept_title, :concept_summary, :bloom_level, :proficiency, :stability,
+                            CAST(:embedding AS vector), now()
+                        )
+                        ON CONFLICT (user_id, skill_id) DO UPDATE SET
+                            course_title = EXCLUDED.course_title,
+                            concept_title = EXCLUDED.concept_title,
+                            concept_summary = EXCLUDED.concept_summary,
+                            bloom_level = EXCLUDED.bloom_level,
+                            proficiency = EXCLUDED.proficiency,
+                            stability = EXCLUDED.stability,
+                            embedding = EXCLUDED.embedding,
+                            updated_at = now()
+                        """
+                    ),
+                    {
+                        "id": str(uuid.uuid4()),
+                        "user_id": user_id,
+                        "course_id": course_id,
+                        "course_title": _sanitize_pg_text(course_title),
+                        "skill_id": c["skill_id"],
+                        "skill_key": c["skill_key"],
+                        "concept_title": _sanitize_pg_text(str(c.get("title") or "")),
+                        "concept_summary": _sanitize_pg_text(str(c.get("description") or "")),
+                        "bloom_level": str(c.get("bloom_level") or "understand"),
+                        "proficiency": float(c.get("proficiency") or 0.4),
+                        "stability": float(c.get("stability") or 1.0),
+                        "embedding": vlit,
+                    },
+                )
+        else:
+            existing_rows = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT skill_id, course_id, course_title, proficiency, stability, embedding_json
+                        FROM learner_concept_vectors
+                        WHERE user_id = :user_id AND course_id <> :course_id
+                        """
+                    ),
+                    {"user_id": user_id, "course_id": course_id},
+                )
+            ).mappings().all()
+
+            for c, vec in zip(concepts, vectors):
+                best_hit = None
+                best_sim = -1.0
+                for row in existing_rows:
+                    raw_emb = row.get("embedding_json")
+                    if not isinstance(raw_emb, str) or not raw_emb.startswith("["):
+                        continue
+                    other_vec = json.loads(raw_emb)
+                    sim = _cosine(vec, other_vec)
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_hit = row
+                if best_hit is not None and best_sim >= min_similarity:
+                    matches.append(
+                        {
+                            "skillKey": c["skill_key"],
+                            "matchedSkillId": best_hit["skill_id"],
+                            "matchedCourseId": best_hit["course_id"],
+                            "matchedCourseTitle": best_hit["course_title"] or "",
+                            "similarity": round(float(best_sim), 4),
+                            "transferredProficiency": round(float(best_hit["proficiency"]), 4),
+                            "transferredStability": round(float(best_hit["stability"]), 4),
+                        }
+                    )
+
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO learner_concept_vectors (
+                            id, user_id, course_id, course_title, skill_id, skill_key,
+                            concept_title, concept_summary, bloom_level, proficiency, stability,
+                            embedding_json
+                        ) VALUES (
+                            :id, :user_id, :course_id, :course_title, :skill_id, :skill_key,
+                            :concept_title, :concept_summary, :bloom_level, :proficiency, :stability,
+                            :embedding_json
+                        )
+                        ON CONFLICT (user_id, skill_id) DO UPDATE SET
+                            course_title = EXCLUDED.course_title,
+                            concept_title = EXCLUDED.concept_title,
+                            concept_summary = EXCLUDED.concept_summary,
+                            bloom_level = EXCLUDED.bloom_level,
+                            proficiency = EXCLUDED.proficiency,
+                            stability = EXCLUDED.stability,
+                            embedding_json = EXCLUDED.embedding_json,
+                            updated_at = CURRENT_TIMESTAMP
+                        """
+                    ),
+                    {
+                        "id": str(uuid.uuid4()),
+                        "user_id": user_id,
+                        "course_id": course_id,
+                        "course_title": _sanitize_pg_text(course_title),
+                        "skill_id": c["skill_id"],
+                        "skill_key": c["skill_key"],
+                        "concept_title": _sanitize_pg_text(str(c.get("title") or "")),
+                        "concept_summary": _sanitize_pg_text(str(c.get("description") or "")),
+                        "bloom_level": str(c.get("bloom_level") or "understand"),
+                        "proficiency": float(c.get("proficiency") or 0.4),
+                        "stability": float(c.get("stability") or 1.0),
+                        "embedding_json": json.dumps(vec),
+                    },
+                )
+
+        await db.commit()
+        return matches

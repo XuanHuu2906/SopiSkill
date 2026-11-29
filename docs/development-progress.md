@@ -2,6 +2,31 @@
 
 > Ghi nhận trạng thái thực tế. Quy ước: **IMPLEMENTED** (có code) / **TESTED** (đã chạy và pass) / **NOT TESTED** (chưa chạy).
 
+## 2026-11-29 — Phase 11 — Neuro-Symbolic Adaptive ITS & Open Learner Model (11A → 11E)
+
+- Repository / branch: SopiSkill · nhánh `feat/phase11-neuro-symbolic-its` (tách từ `feat/phase10b-k8s-helm-chaos` commit `ee5634e`). Kế hoạch đã chốt: `plans/implementation_plan.md` (`DEC-030`).
+- **IMPLEMENTED:**
+  - **Phase 11A (Backend Bayesian Mastery × FSRS-6 DSR & 2-Try Hint):**
+    - Flyway `V9__neuro_symbolic_mastery_fsrs6_and_mistakes.sql`: thêm `core.block_check_events`, `core.learner_mistakes` (`uq_core_learner_mistakes_slot`), mở rộng `core.lesson_attempts`, `core.skills`, `core.skill_mastery`, `core.review_cards`.
+    - `Fsrs6Scheduler.java` (power-law forgetting curve `w20=0.50`, `R(S,S)=0.90`, `inferObjectiveRating`) & `BayesianMasteryService.java` (clean credit `y_eff`: `1.0 / 0.85(almost) / 0.60(try2) / 0.25(try3+|tutor) / 0.0(wrong|revealed)`, rapid-guess cap `<= 0.50` cho `<2000ms` trừ `speed`, Bloom weights `0.80..1.50`, `gamma = 0.92`, OLM state `unseen|struggling|rusty|mastered`).
+    - `LessonController.java` & `PublicBlockProjector.java`: 2-Try Graduated Hint (lần sai 1 ẩn `solution` -> trả `diagnosticHint` + `misconceptionCode` + `suggestSopiWrongAnswer`; lần sai 2 mới mở `solution`), tách XP vs Mastery, lưu `conceptBreakdown` & `detectedMisconceptions`.
+  - **Phase 11B (Q-Matrix 2–3 khái niệm/bài, Diagnostic Distractors & Cross-Course Vector Transfer):**
+    - Alembic `0004_learner_concept_vectors.py` (`rag.learner_concept_vectors` + HNSW cosine index) & `ensure_sqlite_tables()` trong `session.py`.
+    - `RagRepository.upsert_and_match_concepts`, `POST /internal/concepts/index-and-match`, `planner_agent.py` (Kahn topological sort loại bỏ chu trình DAG + tổng hợp 2–3 khái niệm/bài), `providers.py` & `validator_qa.py`, `CourseController.approveCourse` khởi tạo prior cross-course (`cosine >= 0.82`).
+  - **Phase 11C (100% Active Recall `/review` & Objective FSRS-6):**
+    - `LearnerController`: `GET /v1/reviews/due` gắn `promptBlock` xoay vòng theo ngày (0 answer keys, ưu tiên `learner_mistakes`, fallback glossary cloze), `POST /v1/reviews/{cardId}/submit` chấm server-side -> map objective FSRS-6 rating `1..4`, xóa lỗi khi đúng 2 lần liên tiếp (`consecutive_correct >= 2`), chỉ hồi `+1` tim khi recall đúng.
+    - Frontend `lesson/[lessonId]/page.tsx`, `review/page.tsx`, `outbox.ts`, `db.ts`: đo `durationMs`, UI 2-Try Hint + nút *"Gỡ rối cùng Sopi"*, Active Recall UI tương tác đầy đủ cho tất cả block types.
+  - **Phase 11D (Sopi Socratic Diagnostic Context, Bài củng cố 3 phút & OLM 3-Screen UI):**
+    - `TutorController` + `tutor_agent.py`: truyền `diagnosticContext` sạch (0 answer keys!) cho `wrong_answer` và `weakConcepts` cho `regenerate_unit`.
+    - `CourseController.POST /v1/courses/{cid}/units/{uid}/remedial` + `worker_llm.py` (`jobType="generate_remedial"`, `reelEnabled=false`, 3 phút).
+    - `GamificationController.GET /v1/me/knowledge-map` & 3 màn hình OLM (`complete/page.tsx`, `course/[courseId]/page.tsx`, `profile/page.tsx` + Sổ lỗi sai).
+  - **Phase 11E (Offline Ablation & E2E):** `ai-engine/tests/eval/eval_adaptive_its.py`, `docs/phase11-ablation-benchmark-report.md`, `core-api/.../Phase11AdaptiveItsTest.java`, Playwright E2E Scenario #13.
+- **TESTED:**
+  - `core-api`: `./mvnw -B test` (live PG 16 Flyway V9 + Redis 7 + MinIO + `ai-api`) → **exit `0` (`25/25` PASSED**, bao gồm `Phase11AdaptiveItsTest`, `Fsrs6SchedulerTest`, `BayesianMasteryServiceTest`, `PublicBlockProjectorTest`).
+  - `ai-engine`: `../backend/.venv/bin/python -m pytest -q -k "not test_live_"` → **exit `0` (`76 passed, 3 deselected`)**.
+  - Ablation Benchmark (`eval_adaptive_its.py --write-report`, 200 trajectories × 30 ngày, 0đ LLM): Brier `0.2124 → 0.1691` (`-20.4%`), ECE `0.1832 → 0.0768` (`-58.1%`), Gaming MAE `0.6491 → 0.1089` (`-83.2%`), 21-Day Recall AUC `0.7758 → 0.8229`, Cold-Start MAE `0.2961 (M2) → 0.0791 (M3)`.
+  - Frontend: `npm run typecheck && npm run lint` → **`0` errors/warnings**; Playwright Scenario #13 trên full Docker Compose stack → **`1 passed (6.9s)`** với `0` vi phạm WCAG (`axe-core`).
+
 ## 2026-11-28 — Phase 10B — Đóng gói Kubernetes (`Helm` + `KEDA` + `Split Nginx Ingress` + `kind` Multi-Pod Chaos E2E)
 
 - Repository / branch: SopiSkill · nhánh `feat/phase10b-k8s-helm-chaos` (tách từ `feat/phase10a-reel-engine` commit `28e7a25`).

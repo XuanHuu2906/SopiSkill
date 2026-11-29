@@ -358,6 +358,26 @@ paths:
         "401":
           $ref: "#/components/responses/InternalUnauthorized"
 
+  /internal/concepts/index-and-match:
+    post:
+      summary: Index course Q-Matrix concepts into `rag.learner_concept_vectors` and match prior courses >= `minSimilarity`
+      tags: [rag, concepts]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConceptIndexMatchRequest"
+      responses:
+        "200":
+          description: Indexed concept count and prior-course transfer matches
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConceptIndexMatchResponse"
+        "401":
+          $ref: "#/components/responses/InternalUnauthorized"
+
   /internal/rag/courses/{courseId}:
     delete:
       summary: Cascade delete course-scoped rag links/chunks when a course is deleted
@@ -741,6 +761,9 @@ components:
               items:
                 type: object
                 description: Public-safe block projection without answerIndex/acceptedAnswers/answer_key/solution.
+        diagnosticContext:
+          type: ["object", "null"]
+          description: Sanitized open mistakes and top weak concepts without answer keys.
         history:
           type: array
           items:
@@ -986,3 +1009,26 @@ components:
           type: boolean
         duplicate:
           type: boolean
+
+    ConceptIndexMatchRequest:
+      type: object
+      required: [userId, courseId]
+      properties:
+        userId: { type: string }
+        courseId: { type: string }
+        courseTitle: { type: string }
+        minSimilarity: { type: number, default: 0.82 }
+        concepts:
+          type: array
+          items:
+            type: object
+
+    ConceptIndexMatchResponse:
+      type: object
+      required: [indexedCount, matches]
+      properties:
+        indexedCount: { type: integer }
+        matches:
+          type: array
+          items:
+            type: object

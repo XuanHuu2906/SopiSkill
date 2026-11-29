@@ -242,12 +242,46 @@ PLANNER_TOOL_SCHEMAS: list[dict[str, Any]] = [
                                                 "properties": {
                                                     "title": {"type": "string"},
                                                     "focus": {"type": "string"},
+                                                    "conceptKeys": {
+                                                        "type": "array",
+                                                        "items": {"type": "string"},
+                                                    },
                                                 },
                                                 "required": ["title"],
                                             },
                                         },
                                     },
                                     "required": ["title", "lessons"],
+                                },
+                            },
+                            "concepts": {
+                                "type": "array",
+                                "description": "Fine-grained Q-Matrix concepts (2-3 per lesson) with Bloom cognitive levels.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "skillKey": {"type": "string"},
+                                        "title": {"type": "string"},
+                                        "description": {"type": "string"},
+                                        "bloomLevel": {
+                                            "type": "string",
+                                            "enum": ["remember", "understand", "apply", "analyze"],
+                                        },
+                                    },
+                                    "required": ["skillKey", "title"],
+                                },
+                            },
+                            "prerequisites": {
+                                "type": "array",
+                                "description": "Directed acyclic prerequisite edges between skillKey nodes.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fromSkillKey": {"type": "string"},
+                                        "toSkillKey": {"type": "string"},
+                                        "minMastery": {"type": "number"},
+                                    },
+                                    "required": ["fromSkillKey", "toSkillKey"],
                                 },
                             },
                         },
@@ -302,7 +336,12 @@ LESSON_GENERATOR_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "lesson": {
                         "type": "object",
-                        "description": "Complete lesson object with keys `title` (string) and `blocks` (non-empty list of teach, mc, blank, order, match, short, speed, recap blocks).",
+                        "description": (
+                            "Complete lesson object with keys `title` (string) and `blocks` (non-empty list of teach, "
+                            "mc, blank, order, match, short, speed, recap blocks). Practice blocks SHOULD include "
+                            "`conceptKey`, `cognitiveLevel` ('remember'|'understand'|'apply'|'analyze'), and for "
+                            "multiple-choice `distractorDiagnostics`: [{optionIndex, misconceptionCode, hint}]."
+                        ),
                         "properties": {
                             "title": {"type": "string"},
                             "blocks": {

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.lesson.PublicBlockProjector;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -70,5 +71,34 @@ class PublicBlockProjectorTest {
         assertThat(projector.gradeShortSemantic(viShort, "chi muc b tree tang toc truy van")).isTrue();
         assertThat(projector.gradeMc(privateBlocks.get(1), Boolean.TRUE)).isFalse();
         assertThat(projector.gradeMc(privateBlocks.get(1), 1)).isTrue();
+
+        // Phase 11B: private neuro-symbolic fields never leak into public lesson projection
+        Map<String, Object> diagMc = new LinkedHashMap<>();
+        diagMc.put("type", "mc");
+        diagMc.put("question", "Pick the right statement.");
+        diagMc.put("options", List.of("A wrong", "B right", "C wrong"));
+        diagMc.put("answerIndex", 1);
+        diagMc.put("conceptKey", "c1_core");
+        diagMc.put("cognitiveLevel", "analyze");
+        diagMc.put("distractorDiagnostics", List.of(
+                Map.of("optionIndex", 0, "misconceptionCode", "M_A", "hint", "Re-check assumption A")
+        ));
+        Map<String, Object> pubMc = projector.toPublicBlock(lid, 1, 0, diagMc);
+        assertThat(pubMc).doesNotContainKeys("answerIndex", "distractorDiagnostics", "conceptKey", "cognitiveLevel");
+
+        var diagHint = projector.extractDiagnosticHint(diagMc, 0);
+        assertThat(diagHint.misconceptionCode()).isEqualTo("M_A");
+        assertThat(diagHint.diagnosticHint()).isEqualTo("Re-check assumption A");
+
+        // Phase 11C: daily active recall block projection & deterministic grading
+        UUID cardId = UUID.randomUUID();
+        Map<String, Object> reviewPrompt = projector.toReviewPromptBlock(cardId, 20000L, diagMc);
+        assertThat(reviewPrompt).containsKey("options").doesNotContainKeys("answerIndex", "distractorDiagnostics");
+        List<String> reviewOpts = (List<String>) reviewPrompt.get("options");
+        int rightDisplayIdx = reviewOpts.indexOf("B right");
+        int wrongDisplayIdx = reviewOpts.indexOf("A wrong");
+        assertThat(rightDisplayIdx).isGreaterThanOrEqualTo(0);
+        assertThat(projector.gradeReviewBlock(cardId, 20000L, diagMc, rightDisplayIdx)).isTrue();
+        assertThat(projector.gradeReviewBlock(cardId, 20000L, diagMc, wrongDisplayIdx)).isFalse();
     }
 }

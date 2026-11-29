@@ -168,7 +168,7 @@ async def handle_llm_job(
                 "contentFlags": [],
                 "usage": plan_res.usage.model_dump(),
             }
-        elif job_type in {"generate_course", "generate_lesson", "regenerate_unit"}:
+        elif job_type in {"generate_course", "generate_lesson", "regenerate_unit", "generate_remedial"}:
             course_id = str(message.get("courseId") or "")
             lesson_ids: list[str] = [str(lid) for lid in (payload.get("lessonIds") or [])]
             unit_specs = payload.get("units") or [
@@ -209,10 +209,15 @@ async def handle_llm_job(
                     db=db,
                 )
 
+            weak_concepts = payload.get("weakConcepts") if isinstance(payload.get("weakConcepts"), list) else []
             for unit in unit_specs:
                 u_title = str(unit.get("title") or "Unit")
                 for l_title in unit.get("lessonTitles") or []:
                     lesson_profile = {**learner_profile, "_lessonOrder": lesson_order}
+                    if weak_concepts:
+                        lesson_profile["_weakConcepts"] = weak_concepts[:5]
+                    if job_type == "generate_remedial":
+                        lesson_profile["_remedialMode"] = True
                     gen_res = await generate_lesson_with_qa_loop(
                         topic=topic,
                         unit_title=u_title,

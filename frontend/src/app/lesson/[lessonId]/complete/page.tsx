@@ -37,6 +37,22 @@ interface CompleteAttemptSnapshot {
   unitBreakdown?: UnitBreakdownItem[];
   newlyEarnedMilestones?: MilestoneItem[];
   reviewCardCreated?: boolean;
+  effectiveAccuracyPercent?: number;
+  conceptBreakdown?: {
+    skillKey: string;
+    title: string;
+    bloomLevel: string;
+    correct: number;
+    total: number;
+    firstTryCorrect: number;
+    effectivePercent: number;
+  }[];
+  detectedMisconceptions?: {
+    blockIndex: number;
+    code: string;
+    hint: string;
+    conceptKey?: string;
+  }[];
   results?: {
     index: number;
     type: string;
@@ -119,6 +135,8 @@ export default function LessonCompletePage() {
   const hearts = snapshot?.rewards.hearts ?? profile.data?.hearts ?? 5;
   const heartsMax = snapshot?.rewards.heartsMax ?? profile.data?.heartsMax ?? 5;
   const breakdown = snapshot?.unitBreakdown ?? [];
+  const conceptBreakdown = snapshot?.conceptBreakdown ?? [];
+  const misconceptions = snapshot?.detectedMisconceptions ?? [];
   const newlyEarned = snapshot?.newlyEarnedMilestones ?? [];
   const courseHref = snapshot?.courseId ? `/course/${snapshot.courseId}` : "/";
 
@@ -225,6 +243,73 @@ export default function LessonCompletePage() {
               </div>
             ))}
           </div>
+        </section>
+      )}
+
+      {conceptBreakdown.length > 0 && (
+        <section aria-labelledby="olm-concept-heading" style={{ marginTop: 24 }}>
+          <div className="section-head">
+            <h2 id="olm-concept-heading" className="section-title">
+              Năng lực khái niệm vừa cập nhật (OLM)
+            </h2>
+            {typeof snapshot?.effectiveAccuracyPercent === "number" && (
+              <Badge tone="accent">Điểm thực chất {snapshot.effectiveAccuracyPercent}%</Badge>
+            )}
+          </div>
+          <Card>
+            <ul className="unit-breakdown-list" data-testid="concept-breakdown">
+              {conceptBreakdown.map((c) => {
+                const tone =
+                  c.effectivePercent >= 80
+                    ? "success"
+                    : c.effectivePercent < 60
+                      ? "danger"
+                      : "accent";
+                const stateLabel =
+                  c.effectivePercent >= 80
+                    ? "Vững"
+                    : c.effectivePercent < 60
+                      ? "Cần củng cố"
+                      : "Đang tiến bộ";
+                return (
+                  <li key={c.skillKey} className="unit-breakdown-row">
+                    <span style={{ fontWeight: 600 }}>{c.title}</span>
+                    <div className="unit-breakdown-right">
+                      <span className="caption">
+                        Thực chất {c.effectivePercent}% · {c.firstTryCorrect}/{c.total} đúng lần đầu
+                      </span>
+                      <Badge tone={tone}>{stateLabel}</Badge>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </Card>
+        </section>
+      )}
+
+      {misconceptions.length > 0 && (
+        <section aria-labelledby="misconception-heading" style={{ marginTop: 20 }}>
+          <h2 id="misconception-heading" className="section-title" style={{ marginBottom: 10 }}>
+            Điểm cần lưu ý trong bài
+          </h2>
+          <Card variant="tint">
+            <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 6 }}>
+              {misconceptions.map((m) => (
+                <li key={`${m.blockIndex}-${m.code}`} style={{ fontSize: 14 }}>
+                  <strong>Câu {m.blockIndex + 1}</strong> ({m.code}): {m.hint}
+                </li>
+              ))}
+            </ul>
+            <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <ButtonLink href={snapshot?.courseId ? `/review?courseId=${snapshot.courseId}` : "/review"} variant="secondary" size="sm">
+                Luyện sửa lỗi (Active Recall)
+              </ButtonLink>
+              <ButtonLink href={`/lesson/${lessonId}`} variant="ghost" size="sm">
+                Quay lại hỏi Sopi
+              </ButtonLink>
+            </div>
+          </Card>
         </section>
       )}
 
