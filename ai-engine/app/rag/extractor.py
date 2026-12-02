@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import posixpath
 import re
 import unicodedata
+import zipfile
 from html.parser import HTMLParser
 from typing import Any
 
@@ -118,6 +120,258 @@ def extract_arxiv_atom_text(raw_xml: bytes) -> tuple[str, str | None]:
     summary = " ".join((entry.findtext("atom:summary", default="", namespaces=ns) or "").split())
     text = f"{title}\n\n{summary}".strip()
     return text, title or None
+
+
+_MAX_ARCHIVE_ENTRIES = 500
+_MAX_ARCHIVE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+_MAX_SINGLE_ENTRY_BYTES = 15 * 1024 * 1024
+
+
+def _open_zip_safely(raw_bytes: bytes, *, fmt_code: str) -> zipfile.ZipFile:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except zipfile.BadZipFile as exc:
+        raise ExtractionError(f"{fmt_code}_INVALID", f"Invalid {fmt_code} archive.") from exc
+
+    infos = zf.infolist()
+    if len(infos) > _MAX_ARCHIVE_ENTRIES:
+        zf.close()
+        raise ExtractionError("ARCHIVE_TOO_MANY_ENTRIES", f"{fmt_code} archive exceeds {_MAX_ARCHIVE_ENTRIES} entries.")
+    total_size = 0
+    for info in infos:
+        if info.file_size > _MAX_SINGLE_ENTRY_BYTES:
+            zf.close()
+            raise ExtractionError("ARCHIVE_ENTRY_TOO_LARGE", f"{fmt_code} contains an oversized entry.")
+        total_size += info.file_size
+        if total_size > _MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+            zf.close()
+            raise ExtractionError("ARCHIVE_TOO_LARGE", f"{fmt_code} uncompressed content exceeds 50 MB limit.")
+    return zf
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, member_name: str, *, max_bytes: int = _MAX_SINGLE_ENTRY_BYTES) -> bytes:
+    norm = posixpath.normpath(member_name.replace("\\", "/")).lstrip("/")
+    if not norm or norm.startswith("..") or "/../" in f"/{norm}/":
+        raise ExtractionError("ARCHIVE_UNSAFE_PATH", f"Unsafe archive path: {member_name!r}")
+    try:
+        with zf.open(norm, "r") as handle:
+            data = handle.read(max_bytes + 1)
+    except KeyError as exc:
+        raise ExtractionError("ARCHIVE_MEMBER_MISSING", f"Missing required archive member: {norm}") from exc
+    if len(data) > max_bytes:
+        raise ExtractionError("ARCHIVE_ENTRY_TOO_LARGE", f"Archive member {norm!r} exceeds size limit.")
+    return data
+
+
+def extract_markdown_bytes(raw_bytes: bytes) -> str:
+    """Decode uploaded Markdown or plain-text bytes safely (UTF-8, NUL-stripped)."""
+    if not raw_bytes:
+        raise ExtractionError("SOURCE_EMPTY", "Uploaded text document is empty.")
+    text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\x00", "").strip()
+    if not text:
+        raise ExtractionError("SOURCE_EMPTY", "Uploaded text document contains no readable text.")
+    return text
+
+
+_DOCX_HEADING_RE = re.compile(r"^(?:heading|tiêu\s*đề)\s*([1-4])$", re.IGNORECASE)
+
+
+def extract_docx_to_markdown(raw_bytes: bytes) -> str:
+    """Extract DOCX (`word/document.xml`) into heading-preserving Markdown using defusedxml."""
+    zf = _open_zip_safely(raw_bytes, fmt_code="DOCX")
+    try:
+        xml_bytes = _read_zip_member_bounded(zf, "word/document.xml")
+    finally:
+        zf.close()
+
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception as exc:  # noqa: BLE001
+        raise ExtractionError("DOCX_INVALID", "Could not parse DOCX XML content.") from exc
+
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    body = root.find(f"{w_ns}body")
+    if body is None:
+        raise ExtractionError("DOCX_EMPTY", "DOCX document has no body.")
+
+    def _paragraph_text(p_elem: Any) -> str:
+        parts: list[str] = []
+        for node in p_elem.iter():
+            tag = node.tag
+            if tag == f"{w_ns}t" and node.text:
+                parts.append(node.text)
+            elif tag == f"{w_ns}tab":
+                parts.append(" ")
+            elif tag == f"{w_ns}br":
+                parts.append("\n")
+        return "".join(parts).replace("\x00", "").strip()
+
+    def _heading_level(p_elem: Any) -> int:
+        ppr = p_elem.find(f"{w_ns}pPr")
+        if ppr is None:
+            return 0
+        pstyle = ppr.find(f"{w_ns}pStyle")
+        if pstyle is None:
+            return 0
+        val = (pstyle.attrib.get(f"{w_ns}val") or pstyle.attrib.get("val") or "").strip()
+        if val.casefold() in {"title", "subtitle"}:
+            return 1 if val.casefold() == "title" else 2
+        m = _DOCX_HEADING_RE.match(val)
+        if m:
+            return int(m.group(1))
+        return 0
+
+    lines: list[str] = []
+    for child in list(body):
+        if child.tag == f"{w_ns}p":
+            txt = _paragraph_text(child)
+            if not txt:
+                continue
+            lvl = _heading_level(child)
+            if lvl > 0:
+                lines.append(f"{'#' * lvl} {txt}")
+            else:
+                lines.append(txt)
+        elif child.tag == f"{w_ns}tbl":
+            for tr in child.findall(f"{w_ns}tr"):
+                cells = []
+                for tc in tr.findall(f"{w_ns}tc"):
+                    cell_parts = [_paragraph_text(p) for p in tc.findall(f"{w_ns}p")]
+                    cell_txt = " ".join(c for c in cell_parts if c)
+                    if cell_txt:
+                        cells.append(cell_txt)
+                if cells:
+                    lines.append(" | ".join(cells))
+
+    result = "\n\n".join(lines).strip()
+    if not result:
+        raise ExtractionError("DOCX_EMPTY", "DOCX document produced no readable text.")
+    return result
+
+
+class _EpubHtmlToMarkdown(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._heading_level = 0
+        self._heading_buf: list[str] = []
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "nav"}:
+            self._skip_depth += 1
+        elif t in {"h1", "h2", "h3", "h4"} and self._skip_depth == 0:
+            self._heading_level = int(t[1])
+            self._heading_buf = []
+        elif t in {"p", "div", "section", "article", "li", "tr", "br"} and self._skip_depth == 0:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "nav"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t in {"h1", "h2", "h3", "h4"} and self._heading_level > 0:
+            heading = " ".join("".join(self._heading_buf).split())
+            lvl = self._heading_level
+            self._heading_level = 0
+            self._heading_buf = []
+            if heading:
+                self._parts.append(f"\n\n{'#' * lvl} {heading}\n\n")
+        elif t in {"p", "li", "tr"} and self._skip_depth == 0:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._heading_level > 0:
+            self._heading_buf.append(data)
+        else:
+            self._parts.append(data)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self._parts).replace("\x00", "")
+        return re.sub(r"\n{3,}", "\n\n", raw).strip()
+
+
+def extract_epub_to_markdown(raw_bytes: bytes) -> tuple[str, str | None]:
+    """Extract EPUB spine chapters in order into heading-preserving Markdown using defusedxml."""
+    zf = _open_zip_safely(raw_bytes, fmt_code="EPUB")
+    try:
+        container_bytes = _read_zip_member_bounded(zf, "META-INF/container.xml")
+        try:
+            container_root = ET.fromstring(container_bytes)
+        except Exception as exc:  # noqa: BLE001
+            raise ExtractionError("EPUB_INVALID", "Could not parse EPUB container.xml.") from exc
+
+        opf_path = None
+        for elem in container_root.iter():
+            if elem.tag.endswith("rootfile") and elem.attrib.get("full-path"):
+                opf_path = elem.attrib["full-path"].strip()
+                break
+        if not opf_path:
+            raise ExtractionError("EPUB_INVALID", "EPUB container.xml is missing rootfile path.")
+
+        opf_bytes = _read_zip_member_bounded(zf, opf_path)
+        try:
+            opf_root = ET.fromstring(opf_bytes)
+        except Exception as exc:  # noqa: BLE001
+            raise ExtractionError("EPUB_INVALID", "Could not parse EPUB OPF package document.") from exc
+
+        epub_title: str | None = None
+        manifest: dict[str, tuple[str, str]] = {}
+        spine_ids: list[str] = []
+        for elem in opf_root.iter():
+            local = elem.tag.split("}")[-1]
+            if local == "title" and not epub_title and elem.text and elem.text.strip():
+                epub_title = " ".join(elem.text.split())[:180]
+            elif local == "item":
+                item_id = elem.attrib.get("id")
+                href = elem.attrib.get("href")
+                mtype = (elem.attrib.get("media-type") or "").lower()
+                if item_id and href:
+                    manifest[item_id] = (href, mtype)
+            elif local == "itemref":
+                idref = elem.attrib.get("idref")
+                if idref:
+                    spine_ids.append(idref)
+
+        opf_dir = posixpath.dirname(posixpath.normpath(opf_path.replace("\\", "/")))
+        chapters: list[str] = []
+        seen_paths: set[str] = set()
+        page_num = 0
+        total_read = 0
+        for idref in spine_ids:
+            entry = manifest.get(idref)
+            if not entry:
+                continue
+            href, mtype = entry
+            if mtype and not any(k in mtype for k in ("html", "xhtml", "xml")):
+                continue
+            href_clean = href.split("#", 1)[0]
+            member_path = posixpath.normpath(posixpath.join(opf_dir, href_clean)) if opf_dir else posixpath.normpath(href_clean)
+            if member_path in seen_paths:
+                continue
+            seen_paths.add(member_path)
+            try:
+                chap_bytes = _read_zip_member_bounded(zf, member_path)
+            except ExtractionError:
+                continue
+            total_read += len(chap_bytes)
+            if total_read > _MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                raise ExtractionError("ARCHIVE_TOO_LARGE", "EPUB chapter content exceeds 50 MB limit.")
+            parser = _EpubHtmlToMarkdown()
+            parser.feed(chap_bytes.decode("utf-8-sig", errors="replace"))
+            md = parser.get_markdown()
+            if md:
+                page_num += 1
+                chapters.append(f"<!-- page: {page_num} -->\n{md}")
+    finally:
+        zf.close()
+
+    if not chapters:
+        raise ExtractionError("EPUB_EMPTY", "EPUB archive produced no readable chapter text.")
+    return "\n\n".join(chapters), epub_title
 
 
 def chunk_text_with_provenance(

@@ -20,7 +20,10 @@ from app.rag.extractor import (
     chunk_markdown_by_headings,
     chunk_text_with_provenance,
     extract_arxiv_atom_text,
+    extract_docx_to_markdown,
+    extract_epub_to_markdown,
     extract_html_text,
+    extract_markdown_bytes,
     extract_pdf_pages,
 )
 from app.rag.repository import RagRepository
@@ -96,6 +99,40 @@ async def handle_ingest_job(
                     settings=cfg,
                 )
                 pages = [(p, f"p{p}", txt) for p, txt in extracted]
+            elif source_kind in {"markdown_s3", "text_s3"}:
+                storage_key = str(message.get("storageKey") or "")
+                if not storage_key:
+                    raise ExtractionError("STORAGE_KEY_MISSING", f"Missing storageKey for {source_kind} ingest.")
+                raw_bytes = await store.get_bytes(storage_key)
+                raw_md = extract_markdown_bytes(raw_bytes)
+                chunks, heading_levels = chunk_markdown_by_headings(
+                    raw_md,
+                    source_title=resolved_title or "",
+                )
+                pipeline_version = "md-upload-v1" if source_kind == "markdown_s3" else "txt-upload-v1"
+            elif source_kind == "docx_s3":
+                storage_key = str(message.get("storageKey") or "")
+                if not storage_key:
+                    raise ExtractionError("STORAGE_KEY_MISSING", "Missing storageKey for docx_s3 ingest.")
+                raw_bytes = await store.get_bytes(storage_key)
+                raw_md = extract_docx_to_markdown(raw_bytes)
+                chunks, heading_levels = chunk_markdown_by_headings(
+                    raw_md,
+                    source_title=resolved_title or "",
+                )
+                pipeline_version = "docx-v1"
+            elif source_kind == "epub_s3":
+                storage_key = str(message.get("storageKey") or "")
+                if not storage_key:
+                    raise ExtractionError("STORAGE_KEY_MISSING", "Missing storageKey for epub_s3 ingest.")
+                raw_bytes = await store.get_bytes(storage_key)
+                raw_md, epub_title = extract_epub_to_markdown(raw_bytes)
+                resolved_title = resolved_title or epub_title
+                chunks, heading_levels = chunk_markdown_by_headings(
+                    raw_md,
+                    source_title=resolved_title or "",
+                )
+                pipeline_version = "epub-v1"
             elif source_kind in {"web_url", "arxiv_url"}:
                 url = str(message.get("url") or "")
                 fetched = await fetch_url_safe(url, settings=cfg)

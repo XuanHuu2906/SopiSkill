@@ -701,6 +701,7 @@ export interface SourceIngestConfig {
   storageConfigured: boolean;
   maxPdfBytes: number;
   maxPdfPages: number;
+  supportedFormats?: string[];
   pipelineVersion: string;
   /** P4.1 — nếu false, tìm kiếm tài liệu KHÔNG chạy (không được giả vờ có RAG). */
   embeddingEnabled: boolean;

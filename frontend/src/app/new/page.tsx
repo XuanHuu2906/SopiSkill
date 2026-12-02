@@ -169,7 +169,7 @@ export default function NewCoursePage() {
               Tạo khóa học từ tài liệu của bạn
             </div>
             <div style={{ fontSize: 14, color: "var(--ink-2)", marginTop: 2 }}>
-              Tải lên PDF hoặc gắn nguồn bài báo / web để bài giảng bám sát tài liệu gốc.
+              Tải lên PDF, Word (.docx), EPUB, Markdown hoặc TXT và chọn đúng chương muốn học.
             </div>
           </div>
         </div>

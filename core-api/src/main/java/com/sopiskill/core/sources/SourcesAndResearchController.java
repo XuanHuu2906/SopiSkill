@@ -152,6 +152,7 @@ public class SourcesAndResearchController {
         cfg.put("storageConfigured", true);
         cfg.put("maxPdfBytes", 25 * 1024 * 1024);
         cfg.put("maxPdfPages", 200);
+        cfg.put("supportedFormats", List.of("pdf", "md", "txt", "docx", "epub"));
         cfg.put("pipelineVersion", "pypdf-v1");
         cfg.put("embeddingEnabled", true);
         cfg.put("embeddingConfigured", true);
@@ -257,6 +258,79 @@ public class SourcesAndResearchController {
         return ResponseEntity.status(HttpStatus.CREATED).body(loadOwnedOrPublicSource(principal.userId(), sid));
     }
 
+    private record UploadFormat(String ext, String mime, String sourceKind, String defaultTitle) {}
+
+    private UploadFormat resolveUploadFormat(String filename, String contentType) {
+        String lowerName = filename == null ? "" : filename.trim().toLowerCase();
+        String ct = contentType == null ? "" : contentType.split(";")[0].trim().toLowerCase();
+
+        boolean byPdf = lowerName.endsWith(".pdf") || "application/pdf".equals(ct);
+        boolean byMd = lowerName.endsWith(".md") || lowerName.endsWith(".markdown")
+                || "text/markdown".equals(ct) || "text/x-markdown".equals(ct);
+        boolean byTxt = lowerName.endsWith(".txt") || "text/plain".equals(ct);
+        boolean byDocx = lowerName.endsWith(".docx")
+                || "application/vnd.openxmlformats-officedocument.wordprocessingml.document".equals(ct);
+        boolean byEpub = lowerName.endsWith(".epub") || "application/epub+zip".equals(ct);
+
+        // Prefer explicit file extension when content-type is generic (e.g., application/octet-stream or empty)
+        if (lowerName.endsWith(".pdf")) {
+            return new UploadFormat("pdf", "application/pdf", "pdf_s3", "Tài liệu PDF");
+        }
+        if (lowerName.endsWith(".md") || lowerName.endsWith(".markdown")) {
+            return new UploadFormat("md", "text/markdown", "markdown_s3", "Tài liệu Markdown");
+        }
+        if (lowerName.endsWith(".txt")) {
+            return new UploadFormat("txt", "text/plain", "text_s3", "Tài liệu văn bản");
+        }
+        if (lowerName.endsWith(".docx")) {
+            return new UploadFormat(
+                    "docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "docx_s3",
+                    "Tài liệu Word"
+            );
+        }
+        if (lowerName.endsWith(".epub")) {
+            return new UploadFormat("epub", "application/epub+zip", "epub_s3", "Sách EPUB");
+        }
+        if (byPdf) return new UploadFormat("pdf", "application/pdf", "pdf_s3", "Tài liệu PDF");
+        if (byMd) return new UploadFormat("md", "text/markdown", "markdown_s3", "Tài liệu Markdown");
+        if (byTxt) return new UploadFormat("txt", "text/plain", "text_s3", "Tài liệu văn bản");
+        if (byDocx) {
+            return new UploadFormat(
+                    "docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "docx_s3",
+                    "Tài liệu Word"
+            );
+        }
+        if (byEpub) return new UploadFormat("epub", "application/epub+zip", "epub_s3", "Sách EPUB");
+
+        throw new ApiException(
+                HttpStatus.UNPROCESSABLE_ENTITY,
+                "UNSUPPORTED_DOCUMENT_FORMAT",
+                "Chỉ hỗ trợ tệp PDF, Markdown (.md), Văn bản (.txt), Word (.docx) hoặc EPUB (.epub)."
+        );
+    }
+
+    private String resolveSourceKindFromDoc(String storageKey, String mime) {
+        String lowerKey = storageKey == null ? "" : storageKey.trim().toLowerCase();
+        String ct = mime == null ? "" : mime.split(";")[0].trim().toLowerCase();
+        if (lowerKey.endsWith(".md") || lowerKey.endsWith(".markdown") || "text/markdown".equals(ct) || "text/x-markdown".equals(ct)) {
+            return "markdown_s3";
+        }
+        if (lowerKey.endsWith(".txt") || "text/plain".equals(ct)) {
+            return "text_s3";
+        }
+        if (lowerKey.endsWith(".docx") || "application/vnd.openxmlformats-officedocument.wordprocessingml.document".equals(ct)) {
+            return "docx_s3";
+        }
+        if (lowerKey.endsWith(".epub") || "application/epub+zip".equals(ct)) {
+            return "epub_s3";
+        }
+        return "pdf_s3";
+    }
+
     @PostMapping("/v1/sources/upload")
     @Transactional
     public ResponseEntity<Map<String, Object>> presignPdfUpload(
@@ -270,20 +344,17 @@ public class SourcesAndResearchController {
         long maxBytes = 25L * 1024 * 1024;
         long size = body.byteSize() == null ? 0L : body.byteSize();
         if (size <= 0 || size > maxBytes) {
-            throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "PDF_SIZE_INVALID", "Dung lượng PDF phải lớn hơn 0 và không vượt quá 25 MB.");
+            throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "PDF_SIZE_INVALID", "Dung lượng tệp phải lớn hơn 0 và không vượt quá 25 MB.");
         }
-        String ct = body.contentType() == null ? "application/pdf" : body.contentType().trim().toLowerCase();
-        if (!"application/pdf".equals(ct)) {
-            throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "PDF_CONTENT_TYPE_INVALID", "Chỉ hỗ trợ tệp PDF (application/pdf).");
-        }
+        UploadFormat fmt = resolveUploadFormat(body.filename(), body.contentType());
 
         UUID sid = UUID.randomUUID();
         UUID did = UUID.randomUUID();
         String cleanFilename = body.filename().trim().replaceAll("[^a-zA-Z0-9._-]", "_");
         String title = (body.title() != null && !body.title().isBlank())
                 ? body.title().trim()
-                : cleanFilename.replaceAll("(?i)\\.pdf$", "").replace('_', ' ');
-        String storageKey = "sources/" + sid + "/" + did + ".pdf";
+                : cleanFilename.replaceAll("(?i)\\.(pdf|md|markdown|txt|docx|epub)$", "").replace('_', ' ');
+        String storageKey = "sources/" + sid + "/" + did + "." + fmt.ext();
 
         jdbc.sql("""
                 INSERT INTO core.sources (id, owner_id, source_type, title, visibility)
@@ -291,18 +362,19 @@ public class SourcesAndResearchController {
                 """)
                 .param("sid", sid)
                 .param("uid", principal.userId())
-                .param("title", title.isBlank() ? "Tài liệu PDF" : title)
+                .param("title", title.isBlank() ? fmt.defaultTitle() : title)
                 .update();
 
         jdbc.sql("""
                 INSERT INTO core.source_documents (
                     id, source_id, status, origin, mime, byte_size, original_filename, storage_key
                 ) VALUES (
-                    :did, :sid, 'queued', 'upload', 'application/pdf', :size, :fname, :skey
+                    :did, :sid, 'queued', 'upload', :mime, :size, :fname, :skey
                 )
                 """)
                 .param("did", did)
                 .param("sid", sid)
+                .param("mime", fmt.mime())
                 .param("size", size)
                 .param("fname", cleanFilename)
                 .param("skey", storageKey)
@@ -317,6 +389,7 @@ public class SourcesAndResearchController {
         out.put("storageKey", storageKey);
         out.put("uploadUrl", uploadUrl);
         out.put("method", "PUT");
+        out.put("contentType", fmt.mime());
         out.put("expiresInSeconds", expires);
         return ResponseEntity.status(HttpStatus.CREATED).body(out);
     }
@@ -339,37 +412,50 @@ public class SourcesAndResearchController {
 
         UUID docUuid;
         String storageKey;
+        String docMime;
         if (body != null && body.documentId() != null && !body.documentId().isBlank()) {
             docUuid = IdCodec.parse(body.documentId(), "doc");
-            storageKey = jdbc.sql("SELECT storage_key FROM core.source_documents WHERE id = :did AND source_id = :sid")
-                    .param("did", docUuid).param("sid", sid).query(String.class).optional().orElse(null);
+            var docRow = jdbc.sql("SELECT storage_key, mime FROM core.source_documents WHERE id = :did AND source_id = :sid")
+                    .param("did", docUuid)
+                    .param("sid", sid)
+                    .query((rs, rowNum) -> Map.of(
+                            "storageKey", rs.getString("storage_key") == null ? "" : rs.getString("storage_key"),
+                            "mime", rs.getString("mime") == null ? "application/pdf" : rs.getString("mime")
+                    ))
+                    .optional()
+                    .orElse(Map.of("storageKey", "", "mime", "application/pdf"));
+            storageKey = docRow.get("storageKey");
+            docMime = docRow.get("mime");
         } else {
             var latestDoc = jdbc.sql("""
-                    SELECT id, storage_key FROM core.source_documents
+                    SELECT id, storage_key, mime FROM core.source_documents
                     WHERE source_id = :sid ORDER BY created_at DESC LIMIT 1
                     """)
                     .param("sid", sid)
                     .query((rs, rowNum) -> Map.of(
                             "id", rs.getObject("id", UUID.class),
-                            "storageKey", rs.getString("storage_key") == null ? "" : rs.getString("storage_key")
+                            "storageKey", rs.getString("storage_key") == null ? "" : rs.getString("storage_key"),
+                            "mime", rs.getString("mime") == null ? "application/pdf" : rs.getString("mime")
                     ))
                     .optional()
                     .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "DOCUMENT_NOT_FOUND", "Chưa có tệp nào cho nguồn này."));
             docUuid = (UUID) latestDoc.get("id");
             storageKey = String.valueOf(latestDoc.get("storageKey"));
+            docMime = String.valueOf(latestDoc.get("mime"));
         }
 
         jdbc.sql("UPDATE core.source_documents SET status = 'extracting' WHERE id = :did")
                 .param("did", docUuid).update();
 
         boolean useRawText = body != null && body.rawText() != null && !body.rawText().isBlank();
+        String sourceKind = useRawText ? "raw_text" : resolveSourceKindFromDoc(storageKey, docMime);
         Map<String, Object> msg = new LinkedHashMap<>();
         msg.put("sourceId", IdCodec.format("src", sid));
         msg.put("documentId", IdCodec.format("doc", docUuid));
         msg.put("idempotencyKey", "ing_" + docUuid + "_" + System.currentTimeMillis());
         msg.put("ownerId", IdCodec.format("usr", principal.userId()));
         msg.put("sourceTitle", sourceTitle);
-        msg.put("sourceKind", useRawText ? "raw_text" : "pdf_s3");
+        msg.put("sourceKind", sourceKind);
         if (useRawText) {
             msg.put("rawText", body.rawText());
         } else {

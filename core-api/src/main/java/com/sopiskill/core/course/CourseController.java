@@ -66,7 +66,8 @@ public class CourseController {
     public record CreateCourseRequest(
             @NotBlank @Size(min = 1, max = 300) String topic,
             String language,
-            String sourceId
+            String sourceId,
+            List<String> selectedSectionAnchors
     ) {}
 
     public record InterviewAnswerRequest(
@@ -105,6 +106,8 @@ public class CourseController {
         String topic = body.topic().trim();
         TopicGuard.validateOrThrow(topic);
 
+        List<String> selectedAnchors = sanitizeSelectedSectionAnchors(body.selectedSectionAnchors());
+
         Map<String, Object> sourceBrief = null;
         UUID linkedSourceUuid = null;
         if (body.sourceId() != null && !body.sourceId().isBlank()) {
@@ -115,7 +118,10 @@ public class CourseController {
                     .query(String.class)
                     .optional();
             if (briefStrOpt.isPresent() && briefStrOpt.get() != null) {
-                sourceBrief = json.fromJson(briefStrOpt.get(), new TypeReference<>() {});
+                sourceBrief = scopeBriefToSelectedSections(
+                        json.fromJson(briefStrOpt.get(), new TypeReference<>() {}),
+                        selectedAnchors
+                );
             }
         }
 
@@ -131,14 +137,17 @@ public class CourseController {
                 .update();
 
         if (linkedSourceUuid != null) {
+            String anchorsJson = selectedAnchors.isEmpty() ? null : json.toJson(selectedAnchors);
             jdbc.sql("""
-                    INSERT INTO core.course_sources (id, course_id, source_id)
-                    VALUES (:id, :cid, :sid)
-                    ON CONFLICT (course_id, source_id) DO NOTHING
+                    INSERT INTO core.course_sources (id, course_id, source_id, selected_section_anchors)
+                    VALUES (:id, :cid, :sid, CAST(:anchors AS jsonb))
+                    ON CONFLICT (course_id, source_id) DO UPDATE
+                    SET selected_section_anchors = EXCLUDED.selected_section_anchors
                     """)
                     .param("id", UUID.randomUUID())
                     .param("cid", courseId)
                     .param("sid", linkedSourceUuid)
+                    .param("anchors", anchorsJson, java.sql.Types.VARCHAR)
                     .update();
         }
 
@@ -1373,9 +1382,56 @@ public class CourseController {
         out.put("lastCompletedLessonTitle", lastCompletedTitle);
     }
 
+    private List<String> sanitizeSelectedSectionAnchors(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return List.of();
+        }
+        List<String> cleaned = new ArrayList<>();
+        for (String item : raw) {
+            if (item == null) continue;
+            String trimmed = item.trim();
+            if (trimmed.isEmpty()) continue;
+            if (trimmed.length() > 120) {
+                trimmed = trimmed.substring(0, 120);
+            }
+            if (!cleaned.contains(trimmed)) {
+                cleaned.add(trimmed);
+            }
+            if (cleaned.size() >= 60) break;
+        }
+        return cleaned;
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> scopeBriefToSelectedSections(Map<String, Object> brief, List<String> selectedAnchors) {
+        if (brief == null || selectedAnchors == null || selectedAnchors.isEmpty()) {
+            return brief;
+        }
+        Map<String, Object> scoped = new LinkedHashMap<>(brief);
+        Object rawSections = brief.get("sections");
+        if (rawSections instanceof List<?> secList && !secList.isEmpty()) {
+            java.util.Set<String> allowed = new java.util.LinkedHashSet<>(selectedAnchors);
+            List<Object> filtered = new ArrayList<>();
+            for (Object item : secList) {
+                if (item instanceof Map<?, ?> secMap) {
+                    Object anchorObj = secMap.get("anchor");
+                    String anchor = anchorObj == null ? "" : String.valueOf(anchorObj).trim();
+                    if (!anchor.isEmpty() && allowed.contains(anchor)) {
+                        filtered.add(secMap);
+                    }
+                }
+            }
+            if (!filtered.isEmpty()) {
+                scoped.put("sections", filtered);
+                scoped.put("selectedSectionAnchors", selectedAnchors);
+            }
+        }
+        return scoped;
+    }
+
     private Map<String, Object> loadCourseSourceContext(UUID courseId) {
         List<Map<String, Object>> rows = jdbc.sql("""
-                SELECT s.id, s.language, s.brief::text AS brief_text
+                SELECT s.id, s.language, s.brief::text AS brief_text, cs.selected_section_anchors::text AS anchors_text
                 FROM core.course_sources cs
                 JOIN core.sources s ON s.id = cs.source_id
                 WHERE cs.course_id = :cid
@@ -1388,6 +1444,7 @@ public class CourseController {
                     r.put("id", IdCodec.format("src", rs.getObject("id", UUID.class)));
                     r.put("language", rs.getString("language"));
                     r.put("briefText", rs.getString("brief_text"));
+                    r.put("anchorsText", rs.getString("anchors_text"));
                     return r;
                 })
                 .list();
@@ -1402,7 +1459,14 @@ public class CourseController {
                 sourceLanguages.add(lang);
             }
             if (primaryBrief == null && row.get("briefText") != null) {
-                primaryBrief = json.fromJson(String.valueOf(row.get("briefText")), new TypeReference<Map<String, Object>>() {});
+                Map<String, Object> parsed = json.fromJson(String.valueOf(row.get("briefText")), new TypeReference<Map<String, Object>>() {});
+                List<String> anchors = List.of();
+                if (row.get("anchorsText") != null) {
+                    anchors = sanitizeSelectedSectionAnchors(
+                            json.fromJson(String.valueOf(row.get("anchorsText")), new TypeReference<List<String>>() {})
+                    );
+                }
+                primaryBrief = scopeBriefToSelectedSections(parsed, anchors);
             }
         }
         Map<String, Object> ctx = new LinkedHashMap<>();

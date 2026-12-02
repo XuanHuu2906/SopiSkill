@@ -2441,6 +2441,17 @@ components:
           - en
           title: Language
           default: vi
+        sourceId:
+          type: string
+          title: Sourceid
+          description: Optional uploaded or library source ID to ground the course
+        selectedSectionAnchors:
+          type: array
+          items:
+            type: string
+          maxItems: 60
+          title: Selectedsectionanchors
+          description: Optional subset of section anchors from sourceBrief.sections to scope the course
       type: object
       required:
       - topic
