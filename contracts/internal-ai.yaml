@@ -674,6 +674,10 @@ components:
         language:
           type: string
           enum: [vi, en]
+        blockType:
+          type: string
+          enum: [short, blank]
+          default: short
         prompt:
           type: string
         learnerAnswer:
@@ -683,6 +687,15 @@ components:
           type: array
           items:
             type: string
+        keyPoints:
+          type: array
+          items:
+            type: string
+        distractorDiagnostics:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
         modelAnswer:
           type: [string, "null"]
         rubric:
@@ -690,6 +703,23 @@ components:
         dispute:
           type: boolean
           default: false
+        strictMode:
+          type: boolean
+          default: false
+
+    KeyPointCheckOut:
+      type: object
+      required: [index, text, probability, passed]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        text:
+          type: string
+        probability:
+          type: number
+        passed:
+          type: boolean
 
     GradeShortResponse:
       type: object
@@ -708,7 +738,24 @@ components:
           type: string
         method:
           type: string
-          enum: [exact, semantic_rubric, llm_dispute, fallback]
+          enum: [exact, jev_system1, jev_llm_cascade, llm_dispute, semantic_rubric, fallback]
+        calibratedScore:
+          type: [number, "null"]
+        sensorConfidence:
+          type: [number, "null"]
+        contradictionProb:
+          type: [number, "null"]
+        misconceptionCode:
+          type: [string, "null"]
+        diagnosticHint:
+          type: [string, "null"]
+        keyPointChecks:
+          type: array
+          items:
+            $ref: "#/components/schemas/KeyPointCheckOut"
+        escalatedToLlm:
+          type: boolean
+          default: false
         usage:
           $ref: "#/components/schemas/LlmUsageOut"
 

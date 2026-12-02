@@ -107,6 +107,17 @@ class Settings(BaseSettings):
     tts_voice_en: str = "en-US-AriaNeural"
     tts_timeout_seconds: float = 60.0
 
+    # Phase 11F: System-1 Jev calibrated sensor & Dual-Process Cascade (mock default — 0 cost in CI/dev)
+    system_one_provider: str = "mock"  # "mock" | "jev"
+    system_one_api_key: str = ""
+    system_one_base_url: str = "https://api.typesafe.ai/v1"
+    system_one_model: str = "jev-latest"
+    system_one_timeout_ms: int = 800
+    system_one_grey_low: float = 0.35
+    system_one_grey_high: float = 0.72
+    system_one_min_confidence: float = 0.55
+    validator_system_one_enabled: bool = False
+
     readiness_timeout_seconds: float = 2.0
 
     @property

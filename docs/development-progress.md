@@ -2,6 +2,38 @@
 
 > Ghi nhận trạng thái thực tế. Quy ước: **IMPLEMENTED** (có code) / **TESTED** (đã chạy và pass) / **NOT TESTED** (chưa chạy).
 
+## 2026-11-29 — Phase 11F — Dual-Process Neuro-Symbolic ITS (`System-1 Jev` + `System-2 LLM` + `Soft-Evidence Beta`)
+
+- Repository / branch: SopiSkill · nhánh `feat/phase11f-system1-jev` (tách từ `feat/phase11-neuro-symbolic-its` `d7138e3`). Kế hoạch đã chốt: `plans/phase11f_system1_jev_plan.md` (`DEC-031`).
+- **IMPLEMENTED:**
+  - **Neutral `SystemOneProvider` (`ai-engine/app/agents/system_one.py`, `app/core/config.py`):**
+    - `MockSystemOneProvider` (mặc định `SYSTEM_ONE_PROVIDER=mock`, `0đ` chi phí) với nhận diện từ phủ định song ngữ Việt–Anh, phát hiện prompt injection, phân loại ngộ nhận & `confusion_type`.
+    - `JevSystemOneProvider` (`POST https://api.typesafe.ai/v1/systemone`, `model="jev-latest"`, timeout cứng `800ms`, max `1` retry kết nối, fail-fast `503 SYSTEM_ONE_NOT_CONFIGURED` nếu bật `jev` thiếu API key, không log key/PII).
+  - **3 Điểm chạm System-1 (`ai-engine` & `contracts/internal-ai.yaml`):**
+    1. **Chấm câu mở (`short_grader.py`, `schemas/internal.py`, `providers.py`, `api/internal.py`):** Giữ `<1ms` cho câu đóng (`mc`/`order`/`match`/`speed`/`multi-blank`) & exact match; áp dụng `Confidence-Gated Cascade` (`y_sensor` theo công thức RLCD `p_valid * (0.60*s_rubric + 0.40*avg(p_kp))`, chặn bẫy phủ định & prompt injection với delimiter `<<<LEARNER_START>>>...<<<LEARNER_END>>>`, truyền bảng kiểm xác suất Jev vào System-2 LLM chống *sycophancy*, hạ cấp an toàn `fallback` khi timeout/5xx).
+    2. **Tier-2 Validator QA (`validator_qa.py`):** Gom toàn bộ quiz blocks vào **1 request `/v1/systemone` song song** kiểm tra `wrong_answer | ambiguous | weak_distractors | unanswerable` (`rule="JEV_SYSTEM1_QA_FLAG"`, ngưỡng `>= 0.70`).
+    3. **Sopi Tutor Triage (`tutor_agent.py`):** Tiền phân loại `<400ms` (`triage_tutor_turn_with_system_one`, tự bỏ qua nếu quá giờ để bảo vệ SSE TTFB); khi `answer_fishing >= 0.80` khóa cứng Socratic (`STRICT SOCRATIC LOCK`), và chèn `confusion_type` (`prerequisite_gap | concept_confusion | procedural_slip | formula_misread`).
+  - **Flyway `V10`, `Soft-Evidence Beta` & Giải phóng khóa DB (`core-api`):**
+    - `V10__system_one_calibrated_sensor_telemetry.sql` (thuần `ADD COLUMN IF NOT EXISTS` trên `core.short_answer_grades` & `core.block_check_events`).
+    - `BayesianMasteryService.java`: thêm `computeSoftEffectiveCredit(...)` & `sensorAdjustedWeight(...)` giữ tương thích ngược 100%.
+    - `PublicBlockProjector.java`, `LessonController.java`, `LearnerController.java`: tách toàn bộ HTTP sang `ai-engine` ra ngoài `TransactionTemplate` (không giữ khóa ghi PostgreSQL), `submitAttempt` tái sử dụng `core.short_answer_grades`, và thực thi **2-Try `0 Answer Key Leak`** (`keyPointSummary` ở lần sai 1, chỉ trả `keyPointChecks` ở lần sai 2+ hoặc khi đạt).
+  - **Frontend & Contracts (`contracts/public-api.yaml`, `api.ts`, `lesson/[lessonId]/page.tsx`, `review/page.tsx`, `dictionaries.ts`):**
+    - Hiển thị huy hiệu `Đã chạm k/m ý cốt lõi` ở lần sai 1 và bung danh sách kiểm `✓` / `○` từng `keyPoint` từ lần sai 2+ hoặc khi đạt.
+  - **Bộ thực nghiệm Học thuật (`eval_system1_jev.py`, `eval_adaptive_its.py` `M4`):**
+    - 60 ca STEM song ngữ Việt–Anh (`15` Paraphrase, `15` Negation Trap, `15` Partial/Misconception, `15` Adversarial Prompt Injection) đối đầu `G0..G3` (`docs/phase11f-system1-jev-eval-report.md`).
+    - Mở rộng `M4` (`docs/phase11-ablation-benchmark-report.md`).
+- **TESTED:**
+  - `ai-engine`: `../backend/.venv/bin/python -m pytest -v -k "not test_live_"` → **`84 passed, 3 deselected`** (gồm `test_phase11f_system1_jev.py` qua `httpx.MockTransport`) & `bandit -r app scripts -q` → **`0` findings**.
+  - **Live TypeSafe Jev `/v1/systemone` smoke & 60-case STEM eval (`--live`):**
+    - `eval_system1_jev.py --live` (`60` ca VI/EN): `G0 (Keyword Overlap)` Macro-F1 `0.3333` / Negation Reject `0.0000` / Brier `0.3687` → **`G2 (System-1 Jev)`** Macro-F1 `0.9773` / Negation Reject `1.0000` / Misconception Top-1 `0.9111` / Brier `0.0487` / P50 `337.0ms` → **`G3 (Dual-Process Cascade, 11.7% escalation)`** **Macro-F1 `1.0000`**, **Negation & Injection Reject `100%`**, **Brier `0.0454`**, **ECE `0.1172`**, **P50 `326.6ms` / P95 `549.8ms`**.
+    - Live smoke Validator QA bắt lỗi `wrong_answer` (`p_defect = 0.96`); Live smoke Sopi Triage bắt `answer_fishing` (`p = 0.98`).
+  - `eval_adaptive_its.py --write-report` (`200` trajectories × 30 ngày, `0đ`): `M4` giảm tiếp **Brier `0.2107 → 0.1969`** và **ECE `0.1447 → 0.0996`** (`-31.2%` so với `M3`), tăng **21d AUC `0.7683 → 0.7912`**.
+  - `core-api`: `./mvnw -B test` trên live PG 16 (Flyway `V10`) + Redis 7 + MinIO + `ai-api` → **`26/26` PASSED** (gồm `Phase11FSystemOneTest` & `BayesianMasteryServiceTest`).
+  - `frontend`: `npm run lint` (`0` warnings), `npm run typecheck` (`0` errors), `npm run build` (`16/16` routes), và full Docker Compose Playwright E2E → **`13/13` PASSED (`1.2m`, `0` `axe-core` WCAG 2.1 AA violations)**.
+- **NOT TESTED:**
+  - Chạy live kết hợp đồng thời `SYSTEM_ONE_PROVIDER=jev` + `LLM_PROVIDER=deepseek` thật trên ca lưỡng lự (trong `--live` benchmark, nhánh System-2 lưỡng lự dùng `MockProvider` theo chính sách không tiêu tốn token DeepSeek khi chưa có key).
+- **ROLLBACK:** Thuần nhánh `feat/phase11f-system1-jev`; Flyway `V10` thuần additive (`ADD COLUMN IF NOT EXISTS`), mặc định `SYSTEM_ONE_PROVIDER=mock` (`0đ`).
+
 ## 2026-11-29 — Phase 11 — Neuro-Symbolic Adaptive ITS & Open Learner Model (11A → 11E)
 
 - Repository / branch: SopiSkill · nhánh `feat/phase11-neuro-symbolic-its` (tách từ `feat/phase10b-k8s-helm-chaos` commit `ee5634e`). Kế hoạch đã chốt: `plans/implementation_plan.md` (`DEC-030`).

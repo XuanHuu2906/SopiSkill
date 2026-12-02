@@ -33,6 +33,20 @@ class BayesianMasteryServiceTest {
         // Speed rounds should not be penalized for <2s duration
         assertThat(BayesianMasteryService.computeEffectiveCredit(true, 0, false, false, 800, "speed", null))
                 .isCloseTo(1.0, within(1e-9));
+
+        // Phase 11F Soft-Evidence continuous credit + Jeffrey's sensor confidence weighting
+        assertThat(BayesianMasteryService.computeSoftEffectiveCredit(true, 0, false, false, 6000, "short", "got_it", 0.84))
+                .isCloseTo(0.84, within(1e-9));
+        assertThat(BayesianMasteryService.computeSoftEffectiveCredit(true, 1, false, false, 6000, "short", "got_it", 0.80))
+                .isCloseTo(0.48, within(1e-9));
+        assertThat(BayesianMasteryService.computeSoftEffectiveCredit(true, 0, true, false, 6000, "short", "got_it", 0.90))
+                .isCloseTo(0.0, within(1e-9));
+        assertThat(BayesianMasteryService.computeSoftEffectiveCredit(true, 0, false, false, 700, "short", "got_it", 0.92))
+                .isCloseTo(0.50, within(1e-9));
+        assertThat(BayesianMasteryService.sensorAdjustedWeight(1.25, 0.90))
+                .isCloseTo(1.25 * 0.95, within(1e-9));
+        assertThat(BayesianMasteryService.sensorAdjustedWeight(1.25, 0.20))
+                .isCloseTo(1.25 * 0.60, within(1e-9));
     }
 
     @Test

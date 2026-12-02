@@ -1260,6 +1260,55 @@ export default function LessonPage() {
                   <p className="lesson-feedback-text">
                     <MathText text={activeCheck.diagnosticHint || activeCheck.feedback} />
                   </p>
+                  {activeCheck.keyPointSummary && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                        <Badge tone={activeCheck.correct ? "success" : "accent"}>
+                          Đã chạm {activeCheck.keyPointSummary.passedCount}/
+                          {activeCheck.keyPointSummary.totalCount} ý cốt lõi
+                        </Badge>
+                      </div>
+                      {(activeCheck.correct || activeCheck.solutionRevealed) &&
+                        activeCheck.keyPointChecks &&
+                        activeCheck.keyPointChecks.length > 0 && (
+                          <ul
+                            aria-label="Phân tích ý cốt lõi"
+                            style={{
+                              listStyle: "none",
+                              margin: "2px 0 0",
+                              padding: 0,
+                              display: "grid",
+                              gap: 2,
+                              fontSize: 13,
+                              color: "var(--ink)",
+                            }}
+                          >
+                            {activeCheck.keyPointChecks.map((kp) => (
+                              <li
+                                key={kp.index}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  gap: 6,
+                                  color: kp.passed ? "var(--moss-deep)" : "var(--ink-2)",
+                                  fontWeight: kp.passed ? 600 : 400,
+                                }}
+                              >
+                                <span aria-hidden="true">{kp.passed ? "✓" : "○"}</span>
+                                <span>{kp.text}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                    </div>
+                  )}
                   {activeCheck.solution &&
                     current &&
                     solutionText(current, activeCheck.solution) && (

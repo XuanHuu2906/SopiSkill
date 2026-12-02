@@ -498,6 +498,55 @@ public class PublicBlockProjector {
         );
     }
 
+    public boolean isOpenResponseBlock(Map<String, Object> block) {
+        if (block == null) return false;
+        String type = String.valueOf(block.getOrDefault("type", ""));
+        return "short".equals(type) || ("blank".equals(type) && !isMultiBlank(block));
+    }
+
+    public boolean gradeOpenExact(Map<String, Object> block, Object answer) {
+        if (block == null) return false;
+        String type = String.valueOf(block.getOrDefault("type", ""));
+        if ("short".equals(type)) {
+            return gradeShortExact(block, answer);
+        }
+        if ("blank".equals(type) && !isMultiBlank(block)) {
+            return gradeBlank(block, answer);
+        }
+        return false;
+    }
+
+    public List<String> extractAcceptedAnswers(Map<String, Object> block) {
+        if (block == null) return List.of();
+        String type = String.valueOf(block.getOrDefault("type", ""));
+        if ("short".equals(type)) {
+            return toStringList(block.get("acceptedAnswers"));
+        }
+        if ("blank".equals(type) && !isMultiBlank(block)) {
+            List<String> out = new ArrayList<>();
+            String ans = String.valueOf(block.getOrDefault("answer", "")).trim();
+            if (!ans.isEmpty()) out.add(ans);
+            out.addAll(toStringList(block.get("acceptedAnswers")));
+            return out;
+        }
+        return List.of();
+    }
+
+    public String extractOpenPrompt(Map<String, Object> block) {
+        if (block == null) return "";
+        for (String key : List.of("question", "prompt", "sentence", "title")) {
+            Object val = block.get(key);
+            if (val != null && !String.valueOf(val).isBlank()) {
+                return String.valueOf(val);
+            }
+        }
+        return "";
+    }
+
+    public List<String> extractKeyPoints(Map<String, Object> block) {
+        return block == null ? List.of() : toStringList(block.get("keyPoints"));
+    }
+
     public boolean gradeShortExact(Map<String, Object> block, Object answer) {
         if (!(answer instanceof String s) || s.isBlank()) return false;
         String normAns = normalizeSimple(s);

@@ -75,12 +75,23 @@ class GradeShortRequest(BaseModel):
     lessonId: str = Field(min_length=1, max_length=128)
     blockIndex: int = Field(ge=0)
     language: Literal["vi", "en"] = "vi"
+    blockType: Literal["short", "blank"] = "short"
     prompt: str = Field(min_length=1, max_length=2000)
     learnerAnswer: str = Field(default="", max_length=4000)
     acceptedAnswers: list[str] = Field(default_factory=list)
+    keyPoints: list[str] = Field(default_factory=list)
+    distractorDiagnostics: list[dict[str, Any]] = Field(default_factory=list)
     modelAnswer: str | None = None
     rubric: str | None = None
     dispute: bool = False
+    strictMode: bool = False
+
+
+class KeyPointCheckOut(BaseModel):
+    index: int = Field(ge=0)
+    text: str
+    probability: float = Field(ge=0.0, le=1.0)
+    passed: bool
 
 
 class GradeShortResponse(BaseModel):
@@ -88,7 +99,14 @@ class GradeShortResponse(BaseModel):
     verdict: Literal["got_it", "almost", "not_yet"]
     keyPoints: list[str] = Field(default_factory=list)
     feedback: str
-    method: Literal["exact", "semantic_rubric", "llm_dispute", "fallback"]
+    method: Literal["exact", "jev_system1", "jev_llm_cascade", "llm_dispute", "semantic_rubric", "fallback"]
+    calibratedScore: float | None = None
+    sensorConfidence: float | None = None
+    contradictionProb: float | None = None
+    misconceptionCode: str | None = None
+    diagnosticHint: str | None = None
+    keyPointChecks: list[KeyPointCheckOut] = Field(default_factory=list)
+    escalatedToLlm: bool = False
     usage: LlmUsageOut = Field(default_factory=LlmUsageOut)
 
 

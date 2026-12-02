@@ -984,6 +984,18 @@ export interface ReviewGradeResult {
   heartsRefillAt?: string | null;
 }
 
+export interface KeyPointCheck {
+  index: number;
+  text: string;
+  probability: number;
+  passed: boolean;
+}
+
+export interface KeyPointSummary {
+  passedCount: number;
+  totalCount: number;
+}
+
 export interface ReviewSubmitResult extends ReviewGradeResult {
   correct?: boolean;
   inferredRating?: number;
@@ -991,6 +1003,10 @@ export interface ReviewSubmitResult extends ReviewGradeResult {
   solution?: Record<string, unknown> | null;
   misconceptionCode?: string | null;
   diagnosticHint?: string | null;
+  calibratedScore?: number;
+  sensorConfidence?: number;
+  keyPointSummary?: KeyPointSummary;
+  keyPointChecks?: KeyPointCheck[];
 }
 
 export interface KnowledgeMapConcept {
@@ -1174,7 +1190,15 @@ export interface BlockGradeResult {
   blockIndex: number;
   type: string;
   correct: boolean;
-  grader: "deterministic" | "semantic_rubric" | "llm_rubric";
+  grader:
+    | "deterministic"
+    | "exact"
+    | "jev_system1"
+    | "jev_llm_cascade"
+    | "llm_dispute"
+    | "semantic_rubric"
+    | "llm_rubric"
+    | "fallback";
   feedback: string;
   solution: Record<string, unknown> | null;
   disputeAllowed: boolean;
@@ -1187,6 +1211,10 @@ export interface BlockGradeResult {
   verdict?: "got_it" | "almost" | "not_yet";
   gradeId?: string;
   keyPoints?: string[];
+  keyPointSummary?: KeyPointSummary;
+  keyPointChecks?: KeyPointCheck[];
+  calibratedScore?: number;
+  sensorConfidence?: number;
   correctIndices?: number[];
   outcome?: string;
   disputed?: boolean;

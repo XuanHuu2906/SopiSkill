@@ -59,6 +59,11 @@ async function createAndGenerateCourse(
       );
     }
     const textarea = page.locator("#interview-answer");
+    const customBtn = page.getByRole("button", { name: "Khác (tự nhập)" });
+    await textarea.or(customBtn).first().waitFor({ state: "visible", timeout: 10_000 });
+    if (!(await textarea.isVisible().catch(() => false)) && (await customBtn.isVisible().catch(() => false))) {
+      await customBtn.click();
+    }
     await expect(textarea).toBeVisible();
     await textarea.fill(answers[i]);
     const label = i === 4 ? "Gửi câu trả lời cuối" : "Câu tiếp theo";
@@ -281,7 +286,13 @@ test("Wave 4: proposal edit, glossary VocabSheet, per-block check, and settings/
   ];
   for (let i = 0; i < answers.length; i++) {
     await expect(page.locator(".flow-header-meta")).toHaveText(`Câu ${i + 1}/5`);
-    await page.locator("#interview-answer").fill(answers[i]);
+    const textarea = page.locator("#interview-answer");
+    const customBtn = page.getByRole("button", { name: "Khác (tự nhập)" });
+    await textarea.or(customBtn).first().waitFor({ state: "visible", timeout: 10_000 });
+    if (!(await textarea.isVisible().catch(() => false)) && (await customBtn.isVisible().catch(() => false))) {
+      await customBtn.click();
+    }
+    await textarea.fill(answers[i]);
     const label = i === 4 ? "Gửi câu trả lời cuối" : "Câu tiếp theo";
     await page.getByRole("button", { name: label }).click();
   }
@@ -1190,8 +1201,15 @@ test("Phase 11 Neuro-Symbolic ITS: 2-try hint, OLM 3-screen UI, active recall & 
   }
   await nextBtn.click();
 
-  // Step 5: short -> submit final lesson check
+  // Step 5: short -> Phase 11F 2-Try KeyPoint Privacy (Try 1 negation trap hides checklist; pass reveals ✓)
+  await page.locator('input[id^="short-"]').fill("Neuro-Symbolic Mastery không đúng");
+  await page.getByRole("button", { name: "Kiểm tra câu này" }).click();
+  await expect(page.getByText(/Đã chạm \d+\/\d+ ý cốt lõi/)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("list", { name: "Phân tích ý cốt lõi" })).toHaveCount(0);
+
   await page.locator('input[id^="short-"]').fill("Neuro-Symbolic Mastery");
+  await page.getByRole("button", { name: "Kiểm tra câu này" }).click();
+  await expect(page.getByRole("list", { name: "Phân tích ý cốt lõi" })).toBeVisible({ timeout: 10_000 });
   await nextBtn.click();
   await page.waitForURL("**/lesson/*/complete", { timeout: 20_000 });
 

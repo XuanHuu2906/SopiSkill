@@ -6,6 +6,7 @@ import com.sopiskill.core.common.ApiException;
 import com.sopiskill.core.common.IdCodec;
 import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.gamification.GamificationService;
+import com.sopiskill.core.internal.AiEngineClient;
 import com.sopiskill.core.lesson.PublicBlockProjector;
 import com.sopiskill.core.security.AuthPrincipal;
 import com.sopiskill.core.security.CsrfValidator;
@@ -32,6 +33,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -57,6 +59,8 @@ public class LearnerController {
     private final BayesianMasteryService bayesianMastery;
     private final PublicBlockProjector projector;
     private final ObjectMapper mapper;
+    private final AiEngineClient aiEngine;
+    private final TransactionTemplate txTemplate;
 
     public LearnerController(
             JdbcClient jdbc,
@@ -67,7 +71,9 @@ public class LearnerController {
             Fsrs6Scheduler fsrs,
             BayesianMasteryService bayesianMastery,
             PublicBlockProjector projector,
-            ObjectMapper mapper
+            ObjectMapper mapper,
+            AiEngineClient aiEngine,
+            TransactionTemplate txTemplate
     ) {
         this.jdbc = jdbc;
         this.props = props;
@@ -78,6 +84,8 @@ public class LearnerController {
         this.bayesianMastery = bayesianMastery;
         this.projector = projector;
         this.mapper = mapper;
+        this.aiEngine = aiEngine;
+        this.txTemplate = txTemplate;
     }
 
     public record ReviewGradeRequest(
@@ -560,7 +568,6 @@ public class LearnerController {
      * a heart on correct recall.
      */
     @PostMapping("/v1/reviews/{cardId}/submit")
-    @Transactional
     public Map<String, Object> submitActiveRecallReview(
             @AuthenticationPrincipal AuthPrincipal principal,
             @PathVariable String cardId,
@@ -573,7 +580,88 @@ public class LearnerController {
 
         UUID cid = IdCodec.parse(cardId, "crd");
         UUID uid = principal.userId();
+        Instant now = Instant.now();
+        long epochDay = body.epochDay() != null ? body.epochDay() : now.getEpochSecond() / 86400L;
 
+        // Read-only lookup first so any System-1/2 AI grading happens OUTSIDE PostgreSQL FOR UPDATE lock
+        var preCard = jdbc.sql("""
+                SELECT rc.id, rc.course_id, rc.lesson_id, rc.skill_id, rc.card_kind, rc.target_block_index,
+                       l.content_version, l.content_json::text AS content_json, c.language,
+                       COALESCE((
+                           SELECT jsonb_agg(jsonb_build_object('term', g.term, 'definition', g.definition))
+                           FROM core.course_glossary_terms g WHERE g.lesson_id = l.id
+                       ), '[]'::jsonb)::text AS glossary_json
+                FROM core.review_cards rc
+                JOIN core.lessons l ON l.id = rc.lesson_id
+                JOIN core.courses c ON c.id = rc.course_id
+                WHERE rc.id = :cid AND rc.user_id = :uid
+                """)
+                .param("cid", cid)
+                .param("uid", uid)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("courseId", rs.getObject("course_id", UUID.class));
+                    m.put("lessonId", rs.getObject("lesson_id", UUID.class));
+                    m.put("cardKind", rs.getString("card_kind"));
+                    m.put("targetBlockIndex", rs.getObject("target_block_index") == null ? null : rs.getInt("target_block_index"));
+                    m.put("contentVersion", rs.getInt("content_version"));
+                    m.put("contentJson", rs.getString("content_json"));
+                    m.put("glossaryJson", rs.getString("glossary_json"));
+                    m.put("language", rs.getString("language"));
+                    return m;
+                })
+                .optional()
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "CARD_NOT_FOUND", "Không tìm thấy thẻ ôn tập."));
+
+        UUID preLessonId = (UUID) preCard.get("lessonId");
+        List<Map<String, Object>> preBlocks = parseBlocksJson((String) preCard.get("contentJson"));
+        List<Map<String, Object>> preGlossary = parseJsonList((String) preCard.get("glossaryJson"));
+        List<Map<String, Object>> preMistakes = jdbc.sql("""
+                SELECT block_index, misconception_code, misconception_note, error_count, consecutive_correct
+                FROM core.learner_mistakes
+                WHERE user_id = :uid AND lesson_id = :lid AND status = 'open'
+                ORDER BY last_seen_at DESC
+                """)
+                .param("uid", uid).param("lid", preLessonId)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("blockIndex", rs.getInt("block_index"));
+                    m.put("misconceptionCode", rs.getString("misconception_code"));
+                    m.put("misconceptionNote", rs.getString("misconception_note"));
+                    return m;
+                }).list();
+
+        ActiveRecallPick prePicked = (body.blockIndex() != null && body.blockIndex() >= 0 && body.blockIndex() < preBlocks.size()
+                && projector.isGradable(preBlocks.get(body.blockIndex())))
+                ? new ActiveRecallPick(
+                        (String) preCard.get("cardKind"),
+                        body.blockIndex(),
+                        preBlocks.get(body.blockIndex()),
+                        null
+                )
+                : pickActiveRecallBlock(
+                        cid,
+                        (String) preCard.get("cardKind"),
+                        (Integer) preCard.get("targetBlockIndex"),
+                        preBlocks,
+                        preGlossary,
+                        preMistakes,
+                        epochDay
+                );
+
+        if (prePicked.block() == null) {
+            throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "REVIEW_BLOCK_UNAVAILABLE", "Không tìm thấy câu hỏi ôn tập phù hợp.");
+        }
+
+        ReviewOpenGrade preOpenGrade = evaluateReviewOpenOutsideTx(
+                preLessonId,
+                prePicked.blockIndex(),
+                String.valueOf(preCard.getOrDefault("language", "vi")),
+                prePicked.block(),
+                body.answer()
+        );
+
+        return txTemplate.execute(txStatus -> {
         var card = jdbc.sql("""
                 SELECT rc.id, rc.course_id, rc.lesson_id, rc.skill_id, rc.card_kind, rc.target_block_index,
                        rc.state, rc.stability, rc.difficulty, rc.reps, rc.lapses, rc.due_at, rc.last_review_at,
@@ -642,8 +730,6 @@ public class LearnerController {
         UUID courseId = (UUID) card.get("courseId");
         UUID lessonId = (UUID) card.get("lessonId");
         int contentVersion = ((Number) card.get("contentVersion")).intValue();
-        Instant now = Instant.now();
-        long epochDay = body.epochDay() != null ? body.epochDay() : now.getEpochSecond() / 86400L;
 
         List<Map<String, Object>> blocks = parseBlocksJson((String) card.get("contentJson"));
         List<Map<String, Object>> glossary = parseJsonList((String) card.get("glossaryJson"));
@@ -690,17 +776,19 @@ public class LearnerController {
         String btype = String.valueOf(block.getOrDefault("type", ""));
         String shortVerdict = null;
         boolean correct;
-        if ("short".equals(btype)) {
-            if (projector.gradeShortExact(block, body.answer())) {
-                correct = true;
-                shortVerdict = "exact";
-            } else if (projector.gradeShortSemantic(block, body.answer())) {
-                correct = true;
-                shortVerdict = "almost";
-            } else {
-                correct = false;
-                shortVerdict = "wrong";
-            }
+        Double calibratedScore = null;
+        Double sensorConfidence = null;
+        String aiMisconceptionCode = null;
+        String aiDiagnosticHint = null;
+        List<Map<String, Object>> keyPointChecks = List.of();
+        if (preOpenGrade != null) {
+            correct = preOpenGrade.correct();
+            shortVerdict = preOpenGrade.shortVerdict();
+            calibratedScore = preOpenGrade.calibratedScore();
+            sensorConfidence = preOpenGrade.sensorConfidence();
+            aiMisconceptionCode = preOpenGrade.misconceptionCode();
+            aiDiagnosticHint = preOpenGrade.diagnosticHint();
+            keyPointChecks = preOpenGrade.keyPointChecks();
         } else {
             correct = projector.gradeReviewBlock(cid, epochDay, block, body.answer());
         }
@@ -758,8 +846,8 @@ public class LearnerController {
                 .update();
 
         var diag = correct ? null : projector.extractDiagnosticHint(block, body.answer());
-        String misconceptionCode = diag == null ? null : diag.misconceptionCode();
-        String diagnosticHint = diag == null ? null : diag.diagnosticHint();
+        String misconceptionCode = correct ? null : (aiMisconceptionCode != null ? aiMisconceptionCode : (diag == null ? null : diag.misconceptionCode()));
+        String diagnosticHint = correct ? null : (aiDiagnosticHint != null ? aiDiagnosticHint : (diag == null ? null : diag.diagnosticHint()));
 
         // Update learner_mistakes resolution (requires >= 2 consecutive correct recalls to mark resolved)
         boolean mistakeResolved = false;
@@ -822,12 +910,15 @@ public class LearnerController {
             }
         }
 
-        // Update Beta-Binomial x FSRS-6 skill mastery on linked skill
+        // Update Beta-Binomial x FSRS-6 skill mastery on linked skill (Soft-Evidence Beta when sensor available)
         UUID targetSkillId = resolveSkillIdForReview(courseId, lessonId, (UUID) card.get("skillId"), block);
         if (targetSkillId != null) {
-            double credit = BayesianMasteryService.computeEffectiveCredit(
-                    correct, hintUsed ? 1 : 0, false, false, body.durationMs(), btype, shortVerdict);
-            double weight = BayesianMasteryService.bloomWeight(projector.extractCognitiveLevel(block));
+            double credit = BayesianMasteryService.computeSoftEffectiveCredit(
+                    correct, hintUsed ? 1 : 0, false, false, body.durationMs(), btype, shortVerdict, calibratedScore);
+            double weight = BayesianMasteryService.sensorAdjustedWeight(
+                    BayesianMasteryService.bloomWeight(projector.extractCognitiveLevel(block)),
+                    sensorConfidence
+            );
             updateSingleSkillMastery(uid, courseId, targetSkillId, credit, weight, correct, outcome.nextStability(), outcome.nextDifficulty(), now);
         }
 
@@ -858,12 +949,23 @@ public class LearnerController {
         out.put("solution", projector.solutionFor(block));
         if (misconceptionCode != null) out.put("misconceptionCode", misconceptionCode);
         if (diagnosticHint != null) out.put("diagnosticHint", diagnosticHint);
+        if (!keyPointChecks.isEmpty()) {
+            out.put("keyPointChecks", keyPointChecks);
+            int passedCnt = (int) keyPointChecks.stream()
+                    .filter(m -> Boolean.TRUE.equals(m.get("passed"))).count();
+            out.put("keyPointSummary", Map.of("passedCount", passedCnt, "totalCount", keyPointChecks.size()));
+        }
+        if (calibratedScore != null) {
+            out.put("calibratedScore", calibratedScore);
+            out.put("sensorConfidence", sensorConfidence);
+        }
         out.put("hearts", heartInfo.get("hearts"));
         out.put("heartsMax", heartInfo.get("heartsMax"));
         out.put("heartsRefilled", heartInfo.get("heartsRefilled"));
         out.put("heartsRefillAt", heartInfo.get("heartsRefillAt"));
         out.put("newlyEarnedMilestones", heartInfo.getOrDefault("newlyEarnedMilestones", List.of()));
         return out;
+        });
     }
 
     @PostMapping("/v1/reviews/{cardId}/grade")
@@ -1253,6 +1355,89 @@ public class LearnerController {
     private void requireP50Enabled() {
         if (!props.p50Enabled()) {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "P50_DISABLED", "Tính năng ôn tập & lộ trình chưa được bật.");
+        }
+    }
+
+    private record ReviewOpenGrade(
+            boolean correct,
+            String shortVerdict,
+            Double calibratedScore,
+            Double sensorConfidence,
+            String misconceptionCode,
+            String diagnosticHint,
+            List<Map<String, Object>> keyPointChecks
+    ) {}
+
+    @SuppressWarnings("unchecked")
+    private ReviewOpenGrade evaluateReviewOpenOutsideTx(
+            UUID lessonId,
+            int blockIndex,
+            String language,
+            Map<String, Object> block,
+            Object answer
+    ) {
+        if (!projector.isOpenResponseBlock(block)) {
+            return null;
+        }
+        String btype = String.valueOf(block.getOrDefault("type", "short"));
+        List<String> keyPoints = projector.extractKeyPoints(block);
+        if (projector.gradeOpenExact(block, answer)) {
+            List<Map<String, Object>> allChecks = new ArrayList<>();
+            for (int i = 0; i < keyPoints.size(); i++) {
+                allChecks.add(Map.of("index", i, "text", keyPoints.get(i), "probability", 1.0, "passed", true));
+            }
+            return new ReviewOpenGrade(true, "exact", 1.0, 1.0, null, null, allChecks);
+        }
+
+        String rawAnswer = answer == null ? "" : String.valueOf(answer).trim();
+        if (rawAnswer.isEmpty()) {
+            return new ReviewOpenGrade(false, "wrong", 0.0, 1.0, "EMPTY_ANSWER", null, List.of());
+        }
+
+        try {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("lessonId", IdCodec.format("lsn", lessonId));
+            payload.put("blockIndex", blockIndex);
+            payload.put("language", "en".equals(language) ? "en" : "vi");
+            payload.put("blockType", "blank".equals(btype) ? "blank" : "short");
+            payload.put("prompt", projector.extractOpenPrompt(block));
+            payload.put("learnerAnswer", rawAnswer);
+            payload.put("acceptedAnswers", projector.extractAcceptedAnswers(block));
+            payload.put("keyPoints", keyPoints);
+            if (block.get("distractorDiagnostics") instanceof List<?> diags) {
+                payload.put("distractorDiagnostics", diags);
+            }
+            payload.put("dispute", false);
+
+            Map<String, Object> aiResp = aiEngine.postJson(
+                    "/internal/lessons/grade-short",
+                    payload,
+                    null,
+                    Duration.ofSeconds(3)
+            );
+            boolean ok = Boolean.TRUE.equals(aiResp.get("correct"));
+            String verdict = String.valueOf(aiResp.getOrDefault("verdict", ok ? "got_it" : "not_yet"));
+            String shortVerdict = ok ? ("almost".equals(verdict) ? "almost" : "exact") : ("almost".equals(verdict) ? "almost" : "wrong");
+            Double cScore = aiResp.get("calibratedScore") instanceof Number n ? n.doubleValue() : null;
+            Double sConf = aiResp.get("sensorConfidence") instanceof Number n ? n.doubleValue() : null;
+            String mCode = aiResp.get("misconceptionCode") == null ? null : String.valueOf(aiResp.get("misconceptionCode"));
+            String dHint = aiResp.get("diagnosticHint") == null ? null : String.valueOf(aiResp.get("diagnosticHint"));
+            List<Map<String, Object>> kpChecks = aiResp.get("keyPointChecks") instanceof List<?> rawChecks
+                    ? rawChecks.stream().filter(Map.class::isInstance).map(m -> (Map<String, Object>) m).toList()
+                    : List.of();
+            return new ReviewOpenGrade(ok, shortVerdict, cScore, sConf, mCode, dHint, kpChecks);
+        } catch (Exception ex) {
+            if ("short".equals(btype)) {
+                if (projector.gradeShortExact(block, answer)) {
+                    return new ReviewOpenGrade(true, "exact", null, null, null, null, List.of());
+                } else if (projector.gradeShortSemantic(block, answer)) {
+                    return new ReviewOpenGrade(true, "almost", null, null, null, null, List.of());
+                } else {
+                    return new ReviewOpenGrade(false, "wrong", null, null, null, null, List.of());
+                }
+            }
+            boolean ok = projector.gradeBlank(block, answer);
+            return new ReviewOpenGrade(ok, ok ? "exact" : "wrong", null, null, null, null, List.of());
         }
     }
 

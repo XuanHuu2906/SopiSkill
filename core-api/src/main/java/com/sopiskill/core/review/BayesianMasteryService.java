@@ -77,6 +77,59 @@ public class BayesianMasteryService {
         return raw;
     }
 
+    /**
+     * Phase 11F Soft-Evidence Beta-Binomial credit:
+     * Combines anti-gaming penalties (priorFailures, solutionRevealed, tutorConsulted, rapid guess)
+     * with continuous RLCD-calibrated System-1 probability `y_sensor in [0.0, 1.0]`.
+     */
+    public static double computeSoftEffectiveCredit(
+            boolean finalCorrect,
+            int priorFailures,
+            boolean solutionRevealed,
+            boolean tutorConsulted,
+            Integer durationMs,
+            String blockType,
+            String shortVerdict,
+            Double calibratedSensorScore
+    ) {
+        if (calibratedSensorScore == null) {
+            return computeEffectiveCredit(
+                    finalCorrect, priorFailures, solutionRevealed, tutorConsulted, durationMs, blockType, shortVerdict
+            );
+        }
+        if (!finalCorrect || solutionRevealed) {
+            return 0.0;
+        }
+        double eta;
+        if (priorFailures <= 0) {
+            eta = 1.0;
+        } else if (priorFailures == 1) {
+            eta = 0.60;
+        } else {
+            eta = 0.25;
+        }
+        if (tutorConsulted && eta > 0.25) {
+            eta = 0.25;
+        }
+        double clampedSensor = Math.max(0.0, Math.min(1.0, calibratedSensorScore));
+        double yEff = eta * clampedSensor;
+        if (!"speed".equals(blockType) && durationMs != null && durationMs > 0 && durationMs < RAPID_GUESS_THRESHOLD_MS) {
+            return Math.min(yEff, 0.50);
+        }
+        return yEff;
+    }
+
+    /**
+     * Jeffrey's-rule inspired weight modulation by System-1 sensor confidence `c_jev in [0, 1]`.
+     */
+    public static double sensorAdjustedWeight(double bloomWeight, Double sensorConfidence) {
+        if (sensorConfidence == null) {
+            return bloomWeight;
+        }
+        double c = Math.max(0.0, Math.min(1.0, sensorConfidence));
+        return bloomWeight * (0.50 + 0.50 * c);
+    }
+
     public static double bloomWeight(String cognitiveLevel) {
         if (cognitiveLevel == null) return 1.0;
         return switch (cognitiveLevel.trim().toLowerCase()) {

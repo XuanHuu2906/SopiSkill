@@ -534,6 +534,45 @@ function ReviewPromptCard({
               {result.diagnosticHint && !result.correct && (
                 <p style={{ margin: 0 }}>{result.diagnosticHint}</p>
               )}
+              {result.keyPointSummary && (
+                <div style={{ display: "grid", gap: 4 }}>
+                  <div>
+                    <Badge tone={result.correct ? "success" : "accent"}>
+                      Đã chạm {result.keyPointSummary.passedCount}/{result.keyPointSummary.totalCount} ý cốt lõi
+                    </Badge>
+                  </div>
+                  {result.keyPointChecks && result.keyPointChecks.length > 0 && (
+                    <ul
+                      aria-label="Phân tích ý cốt lõi"
+                      style={{
+                        listStyle: "none",
+                        margin: 0,
+                        padding: 0,
+                        display: "grid",
+                        gap: 2,
+                        fontSize: 13,
+                        color: "var(--ink)",
+                      }}
+                    >
+                      {result.keyPointChecks.map((kp) => (
+                        <li
+                          key={kp.index}
+                          style={{
+                            display: "flex",
+                            alignItems: "baseline",
+                            gap: 6,
+                            color: kp.passed ? "var(--moss-deep)" : "var(--ink-2)",
+                            fontWeight: kp.passed ? 600 : 400,
+                          }}
+                        >
+                          <span aria-hidden="true">{kp.passed ? "✓" : "○"}</span>
+                          <span>{kp.text}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               {solText && (
                 <p style={{ margin: 0 }}>
                   <strong>Đáp án chuẩn:</strong> <MathText text={solText} />

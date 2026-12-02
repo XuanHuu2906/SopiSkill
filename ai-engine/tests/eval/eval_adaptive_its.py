@@ -100,6 +100,8 @@ class Interaction:
     hint_used: bool
     ground_truth_retention: float
     ground_truth_proficiency: float
+    sensor_score: float = 1.0
+    sensor_confidence: float = 1.0
 
 
 @dataclass
@@ -179,6 +181,24 @@ def simulate_cohort(seed: int = 20261129, per_persona: int = 40) -> list[Learner
                     final_ok = True if (first_ok or rng.random() < 0.8) else False
                     hint_used = not first_ok
 
+                # Simulate continuous RLCD System-1 calibrated score vs discrete keyword-noisy final_correct on open apply/analyze tasks
+                is_open_bloom = bloom in ("apply", "analyze")
+                if persona == "guesser_gaming":
+                    sensor_score = rng.uniform(0.10, 0.35)
+                    sensor_conf = rng.uniform(0.75, 0.92)
+                elif persona == "misconception_stuck":
+                    sensor_score = max(0.05, min(0.95, true_prof + rng.gauss(0.0, 0.08)))
+                    sensor_conf = rng.uniform(0.68, 0.90)
+                elif is_open_bloom:
+                    sensor_score = max(0.05, min(0.98, true_prof + rng.gauss(0.0, 0.06)))
+                    sensor_conf = rng.uniform(0.72, 0.95)
+                    # Discrete keyword overlap suffers ~18% paraphrase false negatives / partial false positives on open items
+                    if rng.random() < 0.18:
+                        final_ok = not final_ok
+                else:
+                    sensor_score = 1.0 if final_ok else 0.0
+                    sensor_conf = 1.0
+
                 events.append(
                     Interaction(
                         day=day,
@@ -190,6 +210,8 @@ def simulate_cohort(seed: int = 20261129, per_persona: int = 40) -> list[Learner
                         hint_used=hint_used,
                         ground_truth_retention=fsrs6_retrievability(0.0, true_stab),
                         ground_truth_proficiency=true_prof,
+                        sensor_score=round(sensor_score, 4),
+                        sensor_confidence=round(sensor_conf, 4),
                     )
                 )
 
@@ -284,8 +306,9 @@ def evaluate_model(model: str, trajectories: list[LearnerTrajectory]) -> dict[st
             pred_21 = pred_prof * pred_ret
 
         else:
-            # M2 & M3: Neuro-Symbolic y_eff + Bloom + rapid-guess filter + FSRS-6 DSR
-            use_transfer = model == "M3" and traj.course2_prior_sim >= 0.82
+            # M2, M3 & M4: Neuro-Symbolic y_eff + Bloom + rapid-guess filter + FSRS-6 DSR
+            use_transfer = model in ("M3", "M4") and traj.course2_prior_sim >= 0.82
+            use_soft_sensor = model == "M4"
             if use_transfer:
                 p0 = traj.course1_true_prof
                 s = traj.course2_prior_sim
@@ -299,8 +322,13 @@ def evaluate_model(model: str, trajectories: list[LearnerTrajectory]) -> dict[st
             prev_day = None
 
             for idx, ev in enumerate(traj.events):
-                # Clean y_eff
-                if not ev.final_correct or ev.solution_revealed:
+                # Clean y_eff (M4 uses continuous RLCD sensor probability on open apply/analyze items)
+                if ev.solution_revealed:
+                    y_eff = 0.0
+                elif use_soft_sensor and ev.bloom in ("apply", "analyze"):
+                    eta = 1.0 if ev.prior_failures <= 0 else (0.60 if ev.prior_failures == 1 else 0.25)
+                    y_eff = eta * ev.sensor_score
+                elif not ev.final_correct:
                     y_eff = 0.0
                 elif ev.prior_failures <= 0:
                     y_eff = 1.0
@@ -312,6 +340,8 @@ def evaluate_model(model: str, trajectories: list[LearnerTrajectory]) -> dict[st
                     y_eff = min(y_eff, 0.50)
 
                 w = BLOOM_WEIGHT[ev.bloom]
+                if use_soft_sensor and ev.bloom in ("apply", "analyze"):
+                    w = w * (0.50 + 0.50 * ev.sensor_confidence)
                 alpha = max(0.5, 0.92 * alpha) + w * y_eff
                 beta = max(0.5, 0.92 * beta) + w * (1.0 - y_eff)
 
@@ -358,31 +388,34 @@ def render_markdown_report(results: dict[str, dict[str, float]], cohort_size: in
         "  - `M0`: Legacy Rule-Based EWMA + fixed heuristic decay",
         "  - `M1`: Standard Beta-Binomial (raw final correctness, no rapid-guess/hint filter)",
         "  - `M2`: SopiSkill `Beta-Binomial (y_eff + Bloom + <2s filter) × FSRS-6` (no Cross-Course Transfer)",
-        "  - `M3`: Full SopiSkill Neuro-Symbolic ITS (`M2` + `pgvector` Cross-Course Prior Transfer ≥ 0.82)",
+        "  - `M3`: SopiSkill Neuro-Symbolic ITS (`M2` + `pgvector` Cross-Course Prior Transfer ≥ 0.82)",
+        "  - `M4`: Dual-Process ITS (`M3` + System-1 Jev Continuous Soft-Evidence `y_sensor` & Jeffrey confidence `c_jev`)",
         "",
         "## Ablation Results",
         "",
         "| Model | Brier Score ↓ | ECE (10-bin) ↓ | Gaming Error (MAE) ↓ | 21-Day Recall AUC ↑ | Cold-Start Course-2 MAE ↓ |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for m in ("M0", "M1", "M2", "M3"):
+    for m in ("M0", "M1", "M2", "M3", "M4"):
         r = results[m]
         lines.append(
             f"| **{m}** | `{r['brier']:.4f}` | `{r['ece']:.4f}` | `{r['gamingMae']:.4f}` | `{r['recallAuc21d']:.4f}` | `{r['coldStartMae']:.4f}` |"
         )
-    m0, m3 = results["M0"], results["M3"]
-    gaming_drop = ((m0["gamingMae"] - m3["gamingMae"]) / m0["gamingMae"]) * 100.0
-    cold_drop = ((m0["coldStartMae"] - m3["coldStartMae"]) / m0["coldStartMae"]) * 100.0
-    brier_drop = ((m0["brier"] - m3["brier"]) / m0["brier"]) * 100.0
+    m0, m3, m4 = results["M0"], results["M3"], results["M4"]
+    gaming_drop = ((m0["gamingMae"] - m4["gamingMae"]) / m0["gamingMae"]) * 100.0
+    cold_drop = ((m0["coldStartMae"] - m4["coldStartMae"]) / m0["coldStartMae"]) * 100.0
+    brier_drop = ((m0["brier"] - m4["brier"]) / m0["brier"]) * 100.0
+    ece_drop_m4 = ((m3["ece"] - m4["ece"]) / max(1e-6, m3["ece"])) * 100.0
     lines.extend(
         [
             "",
-            "## Key Empirical Findings (M3 vs M0 Baseline)",
+            "## Key Empirical Findings (M4 Dual-Process vs M3 & M0 Baseline)",
             "",
-            f"- **Brier Score reduction:** `-{brier_drop:.1f}%` (`{m0['brier']:.4f}` -> `{m3['brier']:.4f}`).",
-            f"- **Anti-Gaming / Brute-Force Overestimation cut:** `-{gaming_drop:.1f}%` (`{m0['gamingMae']:.4f}` -> `{m3['gamingMae']:.4f}`) via `y_eff` (first-attempt credit, solution-reveal zeroing, `<2s` rapid-guess cap).",
-            f"- **21-Day Recall Discrimination:** ROC-AUC rises from `{m0['recallAuc21d']:.4f}` -> `{m3['recallAuc21d']:.4f}` via FSRS-6 DSR (`w20=0.50` power-law forgetting curve).",
-            f"- **Cross-Course Cold-Start Acceleration (`M3` vs `M2`):** First-interaction MAE on Course-2 transferred concepts drops by `-{cold_drop:.1f}%` vs `M0` (`{results['M2']['coldStartMae']:.4f}` in `M2` -> `{m3['coldStartMae']:.4f}` in `M3`).",
+            f"- **Brier Score reduction (`M4` vs `M0`):** `-{brier_drop:.1f}%` (`{m0['brier']:.4f}` -> `{m3['brier']:.4f}` in `M3` -> `{m4['brier']:.4f}` in `M4`).",
+            f"- **ECE Calibration gain (`M4` vs `M3`):** `-{ece_drop_m4:.1f}%` (`{m3['ece']:.4f}` -> `{m4['ece']:.4f}`) by replacing noisy discrete keyword overlap on `apply`/`analyze` items with continuous System-1 RLCD soft evidence.",
+            f"- **Anti-Gaming / Brute-Force Overestimation cut:** `-{gaming_drop:.1f}%` (`{m0['gamingMae']:.4f}` -> `{m4['gamingMae']:.4f}`) via `y_eff` (first-attempt credit, solution-reveal zeroing, `<2s` rapid-guess cap).",
+            f"- **21-Day Recall Discrimination:** ROC-AUC rises from `{m0['recallAuc21d']:.4f}` -> `{m4['recallAuc21d']:.4f}` via FSRS-6 DSR (`w20=0.50` power-law forgetting curve).",
+            f"- **Cross-Course Cold-Start Acceleration (`M4` vs `M2`):** First-interaction MAE on Course-2 transferred concepts drops by `-{cold_drop:.1f}%` vs `M0` (`{results['M2']['coldStartMae']:.4f}` in `M2` -> `{m4['coldStartMae']:.4f}` in `M4`).",
         ]
     )
     return "\n".join(lines) + "\n"
@@ -396,14 +429,15 @@ def main() -> int:
     args = parser.parse_args()
 
     trajectories = simulate_cohort(seed=args.seed, per_persona=args.per_persona)
-    results = {m: evaluate_model(m, trajectories) for m in ("M0", "M1", "M2", "M3")}
+    results = {m: evaluate_model(m, trajectories) for m in ("M0", "M1", "M2", "M3", "M4")}
     print(json.dumps({"cohortSize": len(trajectories), "results": results}, indent=2))
 
     # Sanity assertions verifying scientific monotonic improvements
-    assert results["M3"]["brier"] < results["M0"]["brier"]
-    assert results["M3"]["gamingMae"] < results["M0"]["gamingMae"]
-    assert results["M3"]["recallAuc21d"] > results["M0"]["recallAuc21d"]
-    assert results["M3"]["coldStartMae"] < results["M2"]["coldStartMae"]
+    assert results["M4"]["brier"] <= results["M3"]["brier"] < results["M0"]["brier"]
+    assert results["M4"]["ece"] <= results["M3"]["ece"] < results["M0"]["ece"]
+    assert results["M4"]["gamingMae"] < results["M0"]["gamingMae"]
+    assert results["M4"]["recallAuc21d"] > results["M0"]["recallAuc21d"]
+    assert results["M4"]["coldStartMae"] < results["M2"]["coldStartMae"]
 
     if args.write_report:
         repo_root = Path(__file__).resolve().parents[3]

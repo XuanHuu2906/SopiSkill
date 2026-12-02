@@ -2262,8 +2262,13 @@ components:
           type: string
           enum:
           - deterministic
+          - exact
+          - jev_system1
+          - jev_llm_cascade
+          - llm_dispute
           - semantic_rubric
           - llm_rubric
+          - fallback
           title: Grader
         feedback:
           type: string
@@ -2278,6 +2283,32 @@ components:
           type: boolean
           title: Disputeallowed
           default: false
+        verdict:
+          type: string
+          enum: [got_it, almost, not_yet]
+        misconceptionCode:
+          type: [string, 'null']
+        diagnosticHint:
+          type: [string, 'null']
+        calibratedScore:
+          type: [number, 'null']
+        sensorConfidence:
+          type: [number, 'null']
+        keyPointSummary:
+          type: object
+          properties:
+            passedCount: { type: integer }
+            totalCount: { type: integer }
+        keyPointChecks:
+          type: array
+          description: Revealed ONLY on Try 2+ or pass (0 Answer Key Leak on Try 1).
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              text: { type: string }
+              probability: { type: number }
+              passed: { type: boolean }
       type: object
       required:
       - blockIndex
