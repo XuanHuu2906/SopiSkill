@@ -387,4 +387,35 @@ public class AiEngineClient {
         }
         return null;
     }
+
+    @SuppressWarnings("unchecked")
+    public java.util.List<Map<String, Object>> indexAndMatchConcepts(
+            String userId,
+            String courseId,
+            String courseTitle,
+            java.util.List<Map<String, Object>> concepts,
+            double minSimilarity,
+            String correlationId
+    ) {
+        if (concepts == null || concepts.isEmpty()) {
+            return java.util.List.of();
+        }
+        try {
+            Map<String, Object> reqBody = new java.util.LinkedHashMap<>();
+            reqBody.put("userId", userId);
+            reqBody.put("courseId", courseId);
+            reqBody.put("courseTitle", courseTitle == null ? "" : courseTitle);
+            reqBody.put("minSimilarity", minSimilarity);
+            reqBody.put("concepts", concepts);
+            Map<String, Object> resp = postJson(
+                    "/internal/concepts/index-and-match", reqBody, correlationId, Duration.ofSeconds(15));
+            Object matches = resp.get("matches");
+            if (matches instanceof java.util.List<?> list) {
+                return (java.util.List<Map<String, Object>>) list;
+            }
+        } catch (Exception ex) {
+            log.warn("ai_engine_concepts_transfer_fallback errorType={}", ex.getClass().getSimpleName());
+        }
+        return java.util.List.of();
+    }
 }

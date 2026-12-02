@@ -12,6 +12,7 @@ import {
   newClientId,
   type BlockGradeResult,
   type Citation,
+  type TutorEntryPoint,
 } from "@/lib/api";
 import { useRequireAuth, useSessionQueryKey } from "../../providers";
 import {
@@ -134,6 +135,22 @@ interface AttemptOut {
     correct: number;
     total: number;
     accuracyPercent: number;
+  }[];
+  effectiveAccuracyPercent?: number;
+  conceptBreakdown?: {
+    skillKey: string;
+    title: string;
+    bloomLevel: string;
+    correct: number;
+    total: number;
+    firstTryCorrect: number;
+    effectivePercent: number;
+  }[];
+  detectedMisconceptions?: {
+    blockIndex: number;
+    code: string;
+    hint: string;
+    conceptKey?: string;
   }[];
   newlyEarnedMilestones?: {
     id?: string;
@@ -402,6 +419,7 @@ export default function LessonPage() {
   const [speedAnswers, setSpeedAnswers] = useState<Record<number, number[]>>({});
   const [step, setStep] = useState(0);
   const [tutorOpen, setTutorOpen] = useState(false);
+  const [tutorEntryPoint, setTutorEntryPoint] = useState<TutorEntryPoint>("tab");
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [vocabOpen, setVocabOpen] = useState(false);
   const [reelOpen, setReelOpen] = useState(false);
@@ -427,12 +445,28 @@ export default function LessonPage() {
   const tutorDocked = tutorOpen && canDock;
 
   const attemptKeyRef = useRef<{ fingerprint: string; id: string } | null>(null);
+  const lessonStartedAtRef = useRef<number>(Date.now());
+  const blockStartedAtRef = useRef<number>(Date.now());
+  const blockDurationsRef = useRef<Record<number, number>>({});
+
+  useEffect(() => {
+    blockStartedAtRef.current = Date.now();
+  }, [step, lessonId]);
+
+  const recordBlockElapsed = (idx: number): number => {
+    const delta = Math.max(0, Date.now() - blockStartedAtRef.current);
+    blockStartedAtRef.current = Date.now();
+    const total = (blockDurationsRef.current[idx] ?? 0) + delta;
+    blockDurationsRef.current[idx] = total;
+    return total;
+  };
 
   const submitMutation = useMutation({
     mutationFn: async (payload: {
       clientAttemptId: string;
       contentVersion: number;
-      answers: { index: number; answer: AnswerValue }[];
+      answers: { index: number; answer: AnswerValue; durationMs?: number }[];
+      totalDurationMs?: number;
     }) => {
       return api<AttemptOut>(`/v1/lessons/${lessonId}/attempts`, {
         method: "POST",
@@ -453,6 +487,9 @@ export default function LessonPage() {
             score: data.score,
             rewards: data.rewards,
             unitBreakdown: data.unitBreakdown ?? [],
+            effectiveAccuracyPercent: data.effectiveAccuracyPercent,
+            conceptBreakdown: data.conceptBreakdown ?? [],
+            detectedMisconceptions: data.detectedMisconceptions ?? [],
             newlyEarnedMilestones: data.newlyEarnedMilestones ?? [],
             reviewCardCreated: data.reviewCardCreated ?? false,
             results: data.results.map((r) => {
@@ -535,7 +572,8 @@ export default function LessonPage() {
   async function saveAttemptToOutboxAndFinish(payload: {
     clientAttemptId: string;
     contentVersion: number;
-    answers: { index: number; answer: AnswerValue }[];
+    answers: { index: number; answer: AnswerValue; durationMs?: number }[];
+    totalDurationMs?: number;
   }) {
     if (!lesson.data || !user?.id) return;
     await enqueueOfflineAttempt({
@@ -546,6 +584,7 @@ export default function LessonPage() {
       lessonTitle: lesson.data.title,
       contentVersion: payload.contentVersion,
       answers: payload.answers,
+      totalDurationMs: payload.totalDurationMs,
     });
     if (typeof window !== "undefined") {
       try {
@@ -575,7 +614,8 @@ export default function LessonPage() {
 
   function submit() {
     if (!lesson.data) return;
-    const answers = buildAnswers(
+    recordBlockElapsed(safeStep);
+    const baseAnswers = buildAnswers(
       lesson.data.blocks,
       {
         mc: mcAnswers,
@@ -588,10 +628,16 @@ export default function LessonPage() {
       },
       orderCandidates,
     );
+    const answers = baseAnswers.map((a) => ({
+      ...a,
+      ...(blockDurationsRef.current[a.index]
+        ? { durationMs: Math.round(blockDurationsRef.current[a.index]) }
+        : {}),
+    }));
     const fingerprint = JSON.stringify({
       lessonId,
       contentVersion: lesson.data.contentVersion,
-      answers,
+      answers: baseAnswers,
     });
     if (!attemptKeyRef.current || attemptKeyRef.current.fingerprint !== fingerprint) {
       attemptKeyRef.current = { fingerprint, id: newClientId("att") };
@@ -600,6 +646,7 @@ export default function LessonPage() {
       clientAttemptId: attemptKeyRef.current.id,
       contentVersion: lesson.data.contentVersion,
       answers,
+      totalDurationMs: Math.max(0, Date.now() - lessonStartedAtRef.current),
     };
 
     if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -1173,12 +1220,14 @@ export default function LessonPage() {
           setCheckError(null);
           try {
             const existingGradeId = blockChecks[safeStep]?.gradeId;
+            const elapsedMs = recordBlockElapsed(safeStep);
             const res =
               dispute && existingGradeId
                 ? await disputeShortGrade(lessonId, existingGradeId)
                 : await gradeLessonBlock(lessonId, safeStep, {
                     contentVersion: lesson.data.contentVersion,
                     answer: single.answer,
+                    durationMs: elapsedMs,
                     ...(dispute ? { dispute: true } : {}),
                   });
             setBlockChecks((prev) => ({ ...prev, [safeStep]: res }));
@@ -1202,11 +1251,64 @@ export default function LessonPage() {
                 <div>
                   <span className="lesson-feedback-title">
                     <Icon name={activeCheck.correct ? "checkCircle" : "close"} size={18} />
-                    {activeCheck.correct ? "Quá chuẩn!" : "Chưa chính xác"}
+                    {activeCheck.correct
+                      ? "Quá chuẩn!"
+                      : activeCheck.retryAllowed && !activeCheck.solutionRevealed
+                        ? "Thử lại lần 1 · Gợi ý chẩn đoán"
+                        : "Chưa chính xác"}
                   </span>
                   <p className="lesson-feedback-text">
-                    <MathText text={activeCheck.feedback} />
+                    <MathText text={activeCheck.diagnosticHint || activeCheck.feedback} />
                   </p>
+                  {activeCheck.keyPointSummary && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                        <Badge tone={activeCheck.correct ? "success" : "accent"}>
+                          Đã chạm {activeCheck.keyPointSummary.passedCount}/
+                          {activeCheck.keyPointSummary.totalCount} ý cốt lõi
+                        </Badge>
+                      </div>
+                      {(activeCheck.correct || activeCheck.solutionRevealed) &&
+                        activeCheck.keyPointChecks &&
+                        activeCheck.keyPointChecks.length > 0 && (
+                          <ul
+                            aria-label="Phân tích ý cốt lõi"
+                            style={{
+                              listStyle: "none",
+                              margin: "2px 0 0",
+                              padding: 0,
+                              display: "grid",
+                              gap: 2,
+                              fontSize: 13,
+                              color: "var(--ink)",
+                            }}
+                          >
+                            {activeCheck.keyPointChecks.map((kp) => (
+                              <li
+                                key={kp.index}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  gap: 6,
+                                  color: kp.passed ? "var(--moss-deep)" : "var(--ink-2)",
+                                  fontWeight: kp.passed ? 600 : 400,
+                                }}
+                              >
+                                <span aria-hidden="true">{kp.passed ? "✓" : "○"}</span>
+                                <span>{kp.text}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                    </div>
+                  )}
                   {activeCheck.solution &&
                     current &&
                     solutionText(current, activeCheck.solution) && (
@@ -1215,16 +1317,30 @@ export default function LessonPage() {
                       </p>
                     )}
                 </div>
-                {activeCheck.disputeAllowed && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={checkingBlock}
-                    onClick={() => void runBlockCheck(true)}
-                  >
-                    Yêu cầu chấm lại
-                  </Button>
-                )}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  {!activeCheck.correct && activeCheck.suggestSopiWrongAnswer && lesson.data.courseId && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setTutorEntryPoint("wrong_answer");
+                        setTutorOpen(true);
+                      }}
+                    >
+                      Gỡ rối cùng Sopi
+                    </Button>
+                  )}
+                  {activeCheck.disputeAllowed && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={checkingBlock}
+                      onClick={() => void runBlockCheck(true)}
+                    >
+                      Yêu cầu chấm lại
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1255,7 +1371,10 @@ export default function LessonPage() {
                     variant="secondary"
                     size="lg"
                     className="lesson-bar-secondary"
-                    onClick={() => setTutorOpen(true)}
+                    onClick={() => {
+                      setTutorEntryPoint("tab");
+                      setTutorOpen(true);
+                    }}
                     aria-label="Hỏi Sopi"
                   >
                     <span className="lesson-bar-glyph" aria-hidden="true">
@@ -1320,6 +1439,7 @@ export default function LessonPage() {
           lessonId={lesson.data.id}
           activeBlockIndex={safeStep}
           blockLabel={current ? BLOCK_LABELS[current.type] : undefined}
+          entryPoint={tutorEntryPoint}
           open={tutorOpen}
           onClose={() => setTutorOpen(false)}
           docked={tutorDocked}

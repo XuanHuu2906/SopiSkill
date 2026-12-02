@@ -1585,6 +1585,55 @@ paths:
         CsrfHeaderAuth: []
       - BearerAuth: []
         CsrfHeaderAuth: []
+  /v1/reviews/{card_id}/submit:
+    post:
+      summary: Submit Active Recall Review (Objective FSRS-6 & Mastery Update)
+      operationId: submit_active_recall_review_v1_reviews__card_id__submit_post
+      parameters:
+      - name: card_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Graded Active Recall response with objective FSRS-6 rating 1..4 and conditional heart refill
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
+  /v1/me/knowledge-map:
+    get:
+      summary: Global Cross-Course Open Learner Model Knowledge Map & Mistake Notebook
+      operationId: get_knowledge_map_v1_me_knowledge_map_get
+      responses:
+        '200':
+          description: Aggregated concept proficiency, FSRS-6 retrievability, OLM states, and learner mistakes
+      security:
+      - AccessCookieAuth: []
+      - BearerAuth: []
+  /v1/courses/{course_id}/units/{unit_id}/remedial:
+    post:
+      summary: Generate On-Demand 3-Minute Remedial Lesson for Weak Concepts
+      operationId: generate_remedial_lesson_v1_courses__course_id__units__unit_id__remedial_post
+      parameters:
+      - name: course_id
+        in: path
+        required: true
+        schema: { type: string }
+      - name: unit_id
+        in: path
+        required: true
+        schema: { type: string }
+      responses:
+        '200':
+          description: Enqueued or reused 3-minute remedial lesson job
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
   /v1/sources:
     post:
       tags:
@@ -2213,8 +2262,13 @@ components:
           type: string
           enum:
           - deterministic
+          - exact
+          - jev_system1
+          - jev_llm_cascade
+          - llm_dispute
           - semantic_rubric
           - llm_rubric
+          - fallback
           title: Grader
         feedback:
           type: string
@@ -2229,6 +2283,32 @@ components:
           type: boolean
           title: Disputeallowed
           default: false
+        verdict:
+          type: string
+          enum: [got_it, almost, not_yet]
+        misconceptionCode:
+          type: [string, 'null']
+        diagnosticHint:
+          type: [string, 'null']
+        calibratedScore:
+          type: [number, 'null']
+        sensorConfidence:
+          type: [number, 'null']
+        keyPointSummary:
+          type: object
+          properties:
+            passedCount: { type: integer }
+            totalCount: { type: integer }
+        keyPointChecks:
+          type: array
+          description: Revealed ONLY on Try 2+ or pass (0 Answer Key Leak on Try 1).
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              text: { type: string }
+              probability: { type: number }
+              passed: { type: boolean }
       type: object
       required:
       - blockIndex
@@ -2361,6 +2441,17 @@ components:
           - en
           title: Language
           default: vi
+        sourceId:
+          type: string
+          title: Sourceid
+          description: Optional uploaded or library source ID to ground the course
+        selectedSectionAnchors:
+          type: array
+          items:
+            type: string
+          maxItems: 60
+          title: Selectedsectionanchors
+          description: Optional subset of section anchors from sourceBrief.sections to scope the course
       type: object
       required:
       - topic

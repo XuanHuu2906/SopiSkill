@@ -7,6 +7,8 @@ import com.sopiskill.core.common.JsonHelper;
 import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.gamification.GamificationService;
 import com.sopiskill.core.internal.AiEngineClient;
+import com.sopiskill.core.review.BayesianMasteryService;
+import com.sopiskill.core.review.Fsrs6Scheduler;
 import com.sopiskill.core.security.AuthPrincipal;
 import com.sopiskill.core.security.CsrfValidator;
 import com.sopiskill.core.security.RateLimiterService;
@@ -16,6 +18,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -30,6 +33,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -55,6 +59,9 @@ public class LessonController {
     private final AiEngineClient aiEngine;
     private final GamificationService gamification;
     private final SopiProperties props;
+    private final BayesianMasteryService masteryService;
+    private final Fsrs6Scheduler fsrs;
+    private final TransactionTemplate txTemplate;
 
     public LessonController(
             JdbcClient jdbc,
@@ -64,7 +71,10 @@ public class LessonController {
             RateLimiterService rateLimiter,
             AiEngineClient aiEngine,
             GamificationService gamification,
-            SopiProperties props
+            SopiProperties props,
+            BayesianMasteryService masteryService,
+            Fsrs6Scheduler fsrs,
+            TransactionTemplate txTemplate
     ) {
         this.jdbc = jdbc;
         this.json = json;
@@ -74,21 +84,26 @@ public class LessonController {
         this.aiEngine = aiEngine;
         this.gamification = gamification;
         this.props = props;
+        this.masteryService = masteryService;
+        this.fsrs = fsrs;
+        this.txTemplate = txTemplate;
     }
 
-    public record AnswerItem(@NotNull Integer index, Object answer) {}
+    public record AnswerItem(@NotNull Integer index, Object answer, Integer durationMs) {}
 
     public record AttemptRequest(
             @NotBlank String clientAttemptId,
             @NotNull Integer contentVersion,
-            @NotNull List<AnswerItem> answers
+            @NotNull List<AnswerItem> answers,
+            Integer totalDurationMs
     ) {}
 
     public record BlockGradeRequest(
             @NotNull Integer contentVersion,
             Object answer,
             Boolean dispute,
-            String disputeReason
+            String disputeReason,
+            Integer durationMs
     ) {}
 
     public record DisputeGradeRequest(String reason) {}
@@ -345,7 +360,6 @@ public class LessonController {
     }
 
     @PostMapping("/{lessonId}/attempts")
-    @Transactional
     public Map<String, Object> submitAttempt(
             @AuthenticationPrincipal AuthPrincipal principal,
             @PathVariable String lessonId,
@@ -360,6 +374,7 @@ public class LessonController {
         var lesson = loadOwnedLesson(uid, lid);
         UUID courseId = (UUID) lesson.get("courseUuid");
         int currentVersion = ((Number) lesson.get("contentVersion")).intValue();
+        String language = String.valueOf(lesson.getOrDefault("language", "vi"));
 
         if (!body.contentVersion().equals(currentVersion)) {
             throw new ApiException(
@@ -371,6 +386,43 @@ public class LessonController {
         }
 
         // Lock user row (`SELECT ... FOR UPDATE`) to serialize concurrent attempt XP/streak/hearts/mastery/milestones/league writes!
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> privateBlocks = (List<Map<String, Object>>) lesson.get("blocks");
+        Map<Integer, Object> answersByIndex = new LinkedHashMap<>();
+        Map<Integer, Integer> durationsByIndex = new LinkedHashMap<>();
+        for (AnswerItem item : body.answers()) {
+            answersByIndex.put(item.index(), item.answer());
+            if (item.durationMs() != null && item.durationMs() > 0) {
+                durationsByIndex.put(item.index(), Math.min(item.durationMs(), 600_000));
+            }
+        }
+
+        // Pre-resolve open-ended blocks (`short` & non-exact single `blank`) OUTSIDE any PostgreSQL write lock
+        Map<Integer, OpenGradeEvaluation> openGradesByIndex = new LinkedHashMap<>();
+        for (int i = 0; i < privateBlocks.size(); i++) {
+            Map<String, Object> blk = privateBlocks.get(i);
+            if (!projector.isGradable(blk) || !projector.isOpenResponseBlock(blk)) continue;
+            Object givenAns = answersByIndex.get(i);
+            if (projector.gradeOpenExact(blk, givenAns)) {
+                List<String> kps = projector.extractKeyPoints(blk);
+                openGradesByIndex.put(i, new OpenGradeEvaluation(
+                        true, "got_it", "exact", "Chính xác!", kps,
+                        1.0, 1.0, 0.0, null, null, buildAllPassedChecks(kps), false
+                ));
+                continue;
+            }
+            String ansStr = givenAns == null ? "" : String.valueOf(givenAns).trim();
+            OpenGradeEvaluation cached = ansStr.isEmpty()
+                    ? null
+                    : findCachedOpenGrade(uid, lid, currentVersion, i, ansStr);
+            if (cached != null) {
+                openGradesByIndex.put(i, cached);
+            } else {
+                openGradesByIndex.put(i, evaluateOpenBlockOutsideTx(lid, i, language, blk, givenAns, false));
+            }
+        }
+
+        return txTemplate.execute(txStatus -> {
         Instant now = Instant.now();
         var userRow = jdbc.sql("""
                 SELECT xp, streak_days, best_streak_days, last_active_day, last_active_date,
@@ -455,32 +507,203 @@ public class LessonController {
                 now
         );
 
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> privateBlocks = (List<Map<String, Object>>) lesson.get("blocks");
-        Map<Integer, Object> answersByIndex = new LinkedHashMap<>();
-        for (AnswerItem item : body.answers()) {
-            answersByIndex.put(item.index(), item.answer());
-        }
+        // Load prior per-block check telemetry (2-Try Graduated Hint + solution reveal tracking)
+        Map<Integer, int[]> priorCheckStats = new LinkedHashMap<>();
+        jdbc.sql("""
+                SELECT block_index,
+                       COUNT(*) FILTER (WHERE correct = FALSE) AS failures,
+                       MAX(CASE WHEN solution_revealed THEN 1 ELSE 0 END) AS revealed,
+                       MIN(duration_ms) AS min_dur
+                FROM core.block_check_events
+                WHERE user_id = :uid AND lesson_id = :lid AND content_version = :ver
+                GROUP BY block_index
+                """)
+                .param("uid", uid)
+                .param("lid", lid)
+                .param("ver", currentVersion)
+                .query((rs, rowNum) -> {
+                    int bIdx = rs.getInt("block_index");
+                    int fails = rs.getInt("failures");
+                    int rev = rs.getInt("revealed");
+                    Integer minDur = rs.getObject("min_dur", Integer.class);
+                    priorCheckStats.put(bIdx, new int[] { fails, rev, minDur == null ? -1 : minDur });
+                    return bIdx;
+                })
+                .list();
+
+        // Detect blocks where learner consulted Sopi Tutor before submitting
+        String formattedLid = IdCodec.format("lsn", lid);
+        java.util.Set<Integer> tutorConsultedBlocks = new java.util.HashSet<>(jdbc.sql("""
+                SELECT DISTINCT (m.context_ref->>'blockIndex')::int
+                FROM core.tutor_messages m
+                JOIN core.tutor_threads t ON t.id = m.thread_id
+                WHERE m.user_id = :uid AND t.course_id = :cid AND m.role = 'user'
+                  AND m.context_ref->>'lessonId' = :flid
+                  AND m.context_ref->>'blockIndex' IS NOT NULL
+                """)
+                .param("uid", uid)
+                .param("cid", courseId)
+                .param("flid", formattedLid)
+                .query(Integer.class)
+                .list());
+
+        // Load skills mapped to this lesson (supports 1..N concepts per lesson via Q-Matrix)
+        List<Map<String, Object>> lessonSkills = jdbc.sql("""
+                SELECT s.id, s.skill_key, s.title, s.bloom_level,
+                       s.transferred_from_skill_id, s.transfer_similarity
+                FROM core.lesson_skills ls
+                JOIN core.skills s ON s.id = ls.skill_id
+                WHERE ls.lesson_id = :lid
+                ORDER BY s.order_index ASC, s.skill_key ASC
+                """)
+                .param("lid", lid)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getObject("id", UUID.class));
+                    m.put("skillKey", rs.getString("skill_key"));
+                    m.put("title", rs.getString("title"));
+                    m.put("bloomLevel", rs.getString("bloom_level"));
+                    m.put("transferredFromSkillId", rs.getObject("transferred_from_skill_id", UUID.class));
+                    m.put("transferSimilarity", rs.getObject("transfer_similarity", Double.class));
+                    return m;
+                })
+                .list();
+
+        String learnerLevel = jdbc.sql("""
+                SELECT payload->'learnerProfile'->>'currentLevel'
+                FROM core.course_proposals
+                WHERE course_id = :cid
+                ORDER BY version DESC LIMIT 1
+                """)
+                .param("cid", courseId)
+                .query(String.class)
+                .optional()
+                .orElse("beginner");
 
         List<Map<String, Object>> results = new ArrayList<>();
         int correct = 0;
         int total = 0;
+        double effectiveSum = 0.0;
+        int totalDurationMs = body.totalDurationMs() != null && body.totalDurationMs() > 0
+                ? Math.min(body.totalDurationMs(), 3_600_000)
+                : 0;
+        boolean computeDurationSum = (totalDurationMs == 0);
+        Integer firstWeakBlockIdx = null;
+        double lowestBlockEff = 2.0;
+
+        // Per-skill evidence accumulator for this attempt
+        Map<UUID, List<double[]>> skillEvidence = new LinkedHashMap<>(); // [yEff, bloomWeight]
+        Map<String, Map<String, Object>> conceptAgg = new LinkedHashMap<>();
+        List<Map<String, Object>> detectedMisconceptions = new ArrayList<>();
+
         for (int i = 0; i < privateBlocks.size(); i++) {
             Map<String, Object> blk = privateBlocks.get(i);
             String btype = String.valueOf(blk.getOrDefault("type", ""));
             if (!projector.isGradable(blk)) continue;
             total++;
-            boolean ok = projector.gradeBlock(lid, currentVersion, i, blk, answersByIndex.get(i));
+            Object givenAns = answersByIndex.get(i);
+            OpenGradeEvaluation openEval = openGradesByIndex.get(i);
+            boolean ok = openEval != null
+                    ? openEval.correct()
+                    : projector.gradeBlock(lid, currentVersion, i, blk, givenAns);
             if (ok) correct++;
-            results.add(Map.of(
-                    "index", i,
-                    "type", btype,
-                    "correct", ok,
-                    "solution", projector.solutionFor(blk)
-            ));
+
+            int[] stats = priorCheckStats.get(i);
+            int priorFailures = stats == null ? 0 : stats[0];
+            boolean solRevealed = stats != null && stats[1] == 1;
+            Integer durMs = durationsByIndex.get(i);
+            if (durMs == null && stats != null && stats[2] > 0) durMs = stats[2];
+            if (computeDurationSum && durMs != null) totalDurationMs += durMs;
+            boolean consulted = tutorConsultedBlocks.contains(i);
+
+            String shortVerdict = openEval != null ? openEval.verdict() : null;
+            Double calibratedScore = openEval != null ? openEval.calibratedScore() : null;
+            Double sensorConfidence = openEval != null ? openEval.sensorConfidence() : null;
+
+            double yEff = BayesianMasteryService.computeSoftEffectiveCredit(
+                    ok, priorFailures, solRevealed, consulted, durMs, btype, shortVerdict, calibratedScore
+            );
+            effectiveSum += yEff;
+            if (yEff < lowestBlockEff) {
+                lowestBlockEff = yEff;
+                firstWeakBlockIdx = i;
+            }
+
+            String cogLevel = projector.extractCognitiveLevel(blk);
+            double weight = BayesianMasteryService.sensorAdjustedWeight(
+                    BayesianMasteryService.bloomWeight(cogLevel),
+                    sensorConfidence
+            );
+            String conceptKey = projector.extractConceptKey(blk);
+
+            List<Map<String, Object>> matchedSkills = List.of();
+            if (conceptKey != null) {
+                matchedSkills = lessonSkills.stream()
+                        .filter(s -> conceptKey.equals(s.get("skillKey")))
+                        .toList();
+            }
+            if (matchedSkills.isEmpty()) {
+                matchedSkills = lessonSkills;
+            }
+            UUID primarySkillId = matchedSkills.isEmpty() ? null : (UUID) matchedSkills.getFirst().get("id");
+            for (Map<String, Object> sk : matchedSkills) {
+                UUID sid = (UUID) sk.get("id");
+                skillEvidence.computeIfAbsent(sid, k -> new ArrayList<>()).add(new double[] { yEff, weight });
+                String sKey = String.valueOf(sk.get("skillKey"));
+                Map<String, Object> cAgg = conceptAgg.computeIfAbsent(sKey, k -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("skillKey", sKey);
+                    m.put("title", String.valueOf(sk.get("title")));
+                    m.put("bloomLevel", String.valueOf(sk.get("bloomLevel")));
+                    m.put("correct", 0);
+                    m.put("total", 0);
+                    m.put("firstTryCorrect", 0);
+                    m.put("yEffSum", 0.0);
+                    return m;
+                });
+                cAgg.put("total", ((Number) cAgg.get("total")).intValue() + 1);
+                if (ok) cAgg.put("correct", ((Number) cAgg.get("correct")).intValue() + 1);
+                if (ok && priorFailures == 0 && !solRevealed) {
+                    cAgg.put("firstTryCorrect", ((Number) cAgg.get("firstTryCorrect")).intValue() + 1);
+                }
+                cAgg.put("yEffSum", ((Number) cAgg.get("yEffSum")).doubleValue() + yEff);
+            }
+
+            if (yEff < 0.80) {
+                var diag = projector.extractDiagnosticHint(blk, givenAns);
+                String mcode = openEval != null && openEval.misconceptionCode() != null
+                        ? openEval.misconceptionCode()
+                        : diag.misconceptionCode();
+                String mhint = openEval != null && openEval.diagnosticHint() != null
+                        ? openEval.diagnosticHint()
+                        : diag.diagnosticHint();
+                upsertLearnerMistake(
+                        uid, courseId, lid, primarySkillId, i, currentVersion, btype,
+                        mcode, mhint, givenAns
+                );
+                detectedMisconceptions.add(Map.of(
+                        "blockIndex", i,
+                        "code", mcode,
+                        "hint", mhint,
+                        "conceptKey", conceptKey == null ? "" : conceptKey
+                ));
+            } else if (yEff >= 0.99) {
+                incrementMistakeResolvedProgress(uid, lid, currentVersion, i);
+            }
+
+            Map<String, Object> resItem = new LinkedHashMap<>();
+            resItem.put("index", i);
+            resItem.put("type", btype);
+            resItem.put("correct", ok);
+            resItem.put("effectiveCredit", Math.round(yEff * 100.0) / 100.0);
+            resItem.put("priorFailures", priorFailures);
+            if (conceptKey != null) resItem.put("conceptKey", conceptKey);
+            resItem.put("solution", projector.solutionFor(blk));
+            results.add(resItem);
         }
 
         boolean completed = PublicBlockProjector.isCompleted(correct, total);
+        double effectiveScore = total == 0 ? 1.0 : (effectiveSum / total);
         int rawXp = gamification.computeRawLessonXp(correct, total, completed);
 
         Integer prevAwarded = jdbc.sql("""
@@ -496,15 +719,22 @@ public class LessonController {
         int alreadyAwarded = prevAwarded == null ? 0 : prevAwarded;
         int xpEarned = Math.max(0, rawXp - alreadyAwarded);
 
+        Map<String, Object> telemetryMap = new LinkedHashMap<>();
+        telemetryMap.put("firstTryCorrect", results.stream().filter(r -> Boolean.TRUE.equals(r.get("correct")) && ((Number) r.get("priorFailures")).intValue() == 0).count());
+        telemetryMap.put("effectiveScore", Math.round(effectiveScore * 1000.0) / 1000.0);
+        telemetryMap.put("tutorConsultedBlocks", tutorConsultedBlocks.size());
+
         UUID attemptId = UUID.randomUUID();
         try {
             jdbc.sql("""
                     INSERT INTO core.lesson_attempts (
                         id, lesson_id, user_id, client_attempt_id, content_version,
-                        correct, total, completed, xp_earned, answers_json, results_json
+                        correct, total, completed, xp_earned, answers_json, results_json,
+                        duration_ms, effective_score, telemetry_json
                     ) VALUES (
                         :id, :lid, :uid, :caid, :ver, :correct, :total, :completed, :xpEarned,
-                        CAST(:answers AS jsonb), CAST(:results AS jsonb)
+                        CAST(:answers AS jsonb), CAST(:results AS jsonb),
+                        :durMs, :effScore, CAST(:tel AS jsonb)
                     )
                     """)
                     .param("id", attemptId)
@@ -518,6 +748,9 @@ public class LessonController {
                     .param("xpEarned", xpEarned)
                     .param("answers", json.toJson(body.answers()))
                     .param("results", json.toJson(results))
+                    .param("durMs", totalDurationMs > 0 ? totalDurationMs : null)
+                    .param("effScore", effectiveScore)
+                    .param("tel", json.toJson(telemetryMap))
                     .update();
         } catch (DataIntegrityViolationException dup) {
             return Map.of(
@@ -550,47 +783,198 @@ public class LessonController {
                     .update();
         }
 
-        // Update BKT/EWMA Skill Mastery inside the same transaction
-        double accuracy = total == 0 ? 1.0 : ((double) correct / total);
-        List<UUID> skillIds = jdbc.sql("SELECT skill_id FROM core.lesson_skills WHERE lesson_id = :lid")
-                .param("lid", lid).query(UUID.class).list();
-        for (UUID skillId : skillIds) {
+        // Update Neuro-Symbolic Beta-Binomial Proficiency + FSRS-6 Stability inside the same ACID transaction
+        UUID weakestSkillId = null;
+        double lowestSkillScore = 2.0;
+        for (Map<String, Object> sk : lessonSkills) {
+            UUID skillId = (UUID) sk.get("id");
+            List<double[]> evList = skillEvidence.getOrDefault(skillId, List.of());
+            if (evList.isEmpty() && total > 0) {
+                evList = List.of(new double[] { effectiveScore, 1.0 });
+            }
+            if (evList.isEmpty()) continue;
+
+            var existingRow = jdbc.sql("""
+                    SELECT alpha, beta, effective_evidence, stability, difficulty, last_review_at,
+                           attempts, correct, total
+                    FROM core.skill_mastery
+                    WHERE user_id = :uid AND skill_id = :sid
+                    """)
+                    .param("uid", uid)
+                    .param("sid", skillId)
+                    .query((rs, rowNum) -> {
+                        Map<String, Object> m = new LinkedHashMap<>();
+                        m.put("alpha", rs.getDouble("alpha"));
+                        m.put("beta", rs.getDouble("beta"));
+                        m.put("effectiveEvidence", rs.getDouble("effective_evidence"));
+                        m.put("stability", rs.getDouble("stability"));
+                        m.put("difficulty", rs.getDouble("difficulty"));
+                        var lra = rs.getTimestamp("last_review_at");
+                        m.put("lastReviewAt", lra == null ? null : lra.toInstant());
+                        m.put("attempts", rs.getInt("attempts"));
+                        m.put("correct", rs.getInt("correct"));
+                        m.put("total", rs.getInt("total"));
+                        return m;
+                    })
+                    .optional();
+
+            double curAlpha;
+            double curBeta;
+            double curEvidence = 0.0;
+            double curStability = 1.0;
+            double curDifficulty = 5.0;
+            Instant curLastReview = null;
+            int prevAttempts = 0;
+
+            if (existingRow.isPresent()) {
+                var r = existingRow.get();
+                curAlpha = ((Number) r.get("alpha")).doubleValue();
+                curBeta = ((Number) r.get("beta")).doubleValue();
+                curEvidence = ((Number) r.get("effectiveEvidence")).doubleValue();
+                curStability = ((Number) r.get("stability")).doubleValue();
+                curDifficulty = ((Number) r.get("difficulty")).doubleValue();
+                curLastReview = (Instant) r.get("lastReviewAt");
+                prevAttempts = ((Number) r.get("attempts")).intValue();
+            } else {
+                UUID transferredId = (UUID) sk.get("transferredFromSkillId");
+                Double transferSim = (Double) sk.get("transferSimilarity");
+                Double transferredProf = null;
+                if (transferredId != null) {
+                    transferredProf = jdbc.sql("""
+                            SELECT alpha / NULLIF(alpha + beta, 0)
+                            FROM core.skill_mastery
+                            WHERE user_id = :uid AND skill_id = :tsid
+                            """)
+                            .param("uid", uid)
+                            .param("tsid", transferredId)
+                            .query(Double.class)
+                            .optional()
+                            .orElse(null);
+                }
+                var prior = BayesianMasteryService.initialPrior(learnerLevel, transferSim, transferredProf);
+                curAlpha = prior.alpha();
+                curBeta = prior.beta();
+            }
+
+            int openMistakes = jdbc.sql("""
+                    SELECT COUNT(*) FROM core.learner_mistakes
+                    WHERE user_id = :uid AND skill_id = :sid AND status = 'open'
+                    """)
+                    .param("uid", uid).param("sid", skillId).query(Integer.class).single();
+
+            BayesianMasteryService.MasteryUpdate lastUpd = null;
+            for (int eIdx = 0; eIdx < evList.size(); eIdx++) {
+                double[] ev = evList.get(eIdx);
+                lastUpd = masteryService.updateSkillMastery(
+                        curAlpha, curBeta, curEvidence, curStability, curDifficulty,
+                        curLastReview, prevAttempts + eIdx, ev[0], ev[1], openMistakes, now
+                );
+                curAlpha = lastUpd.alpha();
+                curBeta = lastUpd.beta();
+                curEvidence = lastUpd.effectiveEvidence();
+                curStability = lastUpd.stability();
+                curDifficulty = lastUpd.difficulty();
+                curLastReview = now;
+            }
+            if (lastUpd == null) continue;
+
+            if (lastUpd.effectiveMastery() < lowestSkillScore) {
+                lowestSkillScore = lastUpd.effectiveMastery();
+                weakestSkillId = skillId;
+            }
+
             jdbc.sql("""
                     INSERT INTO core.skill_mastery (
                         id, user_id, course_id, skill_id, mastery_score, method,
-                        attempts, correct, total, pass_threshold, last_attempt_at
+                        attempts, correct, total, pass_threshold, last_attempt_at,
+                        alpha, beta, effective_evidence, stability, difficulty, last_review_at, olm_state
                     ) VALUES (
-                        :id, :uid, :cid, :sid, :score, 'bkt_ewma', 1, :correct, :total, 0.7, now()
+                        :id, :uid, :cid, :sid, :score, 'neuro_symbolic_beta_fsrs6',
+                        1, :correct, :total, 0.7, now(),
+                        :alpha, :beta, :ev, :stab, :diff, :lra, :olm
                     )
                     ON CONFLICT (user_id, skill_id) DO UPDATE SET
-                        mastery_score = LEAST(1.0, GREATEST(0.0, core.skill_mastery.mastery_score * 0.4 + :score * 0.6)),
+                        mastery_score = :score,
+                        method = 'neuro_symbolic_beta_fsrs6',
                         attempts = core.skill_mastery.attempts + 1,
                         correct = core.skill_mastery.correct + :correct,
                         total = core.skill_mastery.total + :total,
-                        last_attempt_at = now()
+                        last_attempt_at = now(),
+                        alpha = :alpha,
+                        beta = :beta,
+                        effective_evidence = :ev,
+                        stability = :stab,
+                        difficulty = :diff,
+                        last_review_at = :lra,
+                        olm_state = :olm
                     """)
                     .param("id", UUID.randomUUID())
                     .param("uid", uid)
                     .param("cid", courseId)
                     .param("sid", skillId)
-                    .param("score", accuracy)
+                    .param("score", lastUpd.effectiveMastery())
                     .param("correct", correct)
                     .param("total", total)
+                    .param("alpha", lastUpd.alpha())
+                    .param("beta", lastUpd.beta())
+                    .param("ev", lastUpd.effectiveEvidence())
+                    .param("stab", lastUpd.stability())
+                    .param("diff", lastUpd.difficulty())
+                    .param("lra", java.sql.Timestamp.from(now))
+                    .param("olm", lastUpd.olmState())
                     .update();
         }
 
-        // Create initial FSRS review card on first attempt
+        // Create initial FSRS-6 review card calibrated from clean effectiveScore on first attempt
+        int initRating = Fsrs6Scheduler.initialRatingFromEffectiveScore(effectiveScore);
+        Fsrs6Scheduler.ReviewOutcome initCard = fsrs.initialState(initRating);
+        Instant initDue = now.plusSeconds(initCard.intervalHours() * 3600L);
         int createdCard = jdbc.sql("""
-                INSERT INTO core.review_cards (id, user_id, course_id, lesson_id, state, stability, difficulty, due_at)
-                VALUES (:id, :uid, :cid, :lid, 1, 1.0, 5.0, :due)
+                INSERT INTO core.review_cards (
+                    id, user_id, course_id, lesson_id, skill_id, card_kind, target_block_index,
+                    state, stability, difficulty, due_at, last_review_at, scheduler_version,
+                    reps, lapses, elapsed_days, scheduled_days
+                )
+                VALUES (
+                    :id, :uid, :cid, :lid, :sid, :ckind, :tbidx,
+                    :state, :stab, :diff, :due, :lra, :sver,
+                    1, :lapses, 0.0, :sdays
+                )
                 ON CONFLICT (user_id, lesson_id) DO NOTHING
                 """)
                 .param("id", UUID.randomUUID())
                 .param("uid", uid)
                 .param("cid", courseId)
                 .param("lid", lid)
-                .param("due", java.sql.Timestamp.from(now.plusSeconds(86400)))
+                .param("sid", weakestSkillId)
+                .param("ckind", firstWeakBlockIdx != null && lowestBlockEff < 0.80 ? "mistake_retry" : "lesson_recall")
+                .param("tbidx", firstWeakBlockIdx)
+                .param("state", initCard.nextState())
+                .param("stab", initCard.nextStability())
+                .param("diff", initCard.nextDifficulty())
+                .param("due", java.sql.Timestamp.from(initDue))
+                .param("lra", java.sql.Timestamp.from(now))
+                .param("sver", Fsrs6Scheduler.SCHEDULER_VERSION)
+                .param("lapses", initCard.nextLapses())
+                .param("sdays", initCard.scheduledDays())
                 .update();
+
+        List<Map<String, Object>> conceptBreakdown = new ArrayList<>();
+        for (Map<String, Object> c : conceptAgg.values()) {
+            int tot = ((Number) c.get("total")).intValue();
+            int okCnt = ((Number) c.get("correct")).intValue();
+            int firstOk = ((Number) c.get("firstTryCorrect")).intValue();
+            double ySum = ((Number) c.get("yEffSum")).doubleValue();
+            conceptBreakdown.add(Map.of(
+                    "skillKey", c.get("skillKey"),
+                    "title", c.get("title"),
+                    "bloomLevel", c.get("bloomLevel"),
+                    "correct", okCnt,
+                    "total", tot,
+                    "firstTryCorrect", firstOk,
+                    "effectivePercent", tot == 0 ? 100 : (int) Math.round((ySum / tot) * 100.0)
+            ));
+        }
 
         Map<String, Object> rewards = new LinkedHashMap<>();
         rewards.put("xp", gamResult.newXp());
@@ -609,16 +993,19 @@ public class LessonController {
         resp.put("attemptId", IdCodec.format("att", attemptId));
         resp.put("duplicate", false);
         resp.put("score", Map.of("correct", correct, "total", total));
+        resp.put("effectiveAccuracyPercent", (int) Math.round(effectiveScore * 100.0));
         resp.put("rewards", rewards);
         resp.put("results", results);
         resp.put("unitBreakdown", GamificationService.buildUnitBreakdown(results));
+        resp.put("conceptBreakdown", conceptBreakdown);
+        resp.put("detectedMisconceptions", detectedMisconceptions);
         resp.put("newlyEarnedMilestones", gamResult.newlyEarnedMilestones());
         resp.put("reviewCardCreated", createdCard > 0);
         return resp;
+        });
     }
 
     @PostMapping("/{lessonId}/blocks/{blockIndex}/grade")
-    @Transactional
     public Map<String, Object> gradeSingleBlock(
             @AuthenticationPrincipal AuthPrincipal principal,
             @PathVariable String lessonId,
@@ -629,9 +1016,11 @@ public class LessonController {
         csrf.verify(request);
         rateLimiter.check(request, "block_grade", 120, 60);
 
+        UUID uid = principal.userId();
         UUID lid = IdCodec.parse(lessonId, "lsn");
-        var lesson = loadOwnedLesson(principal.userId(), lid);
+        var lesson = loadOwnedLesson(uid, lid);
         int currentVersion = ((Number) lesson.get("contentVersion")).intValue();
+        String language = String.valueOf(lesson.getOrDefault("language", "vi"));
         if (!body.contentVersion().equals(currentVersion)) {
             throw new ApiException(HttpStatus.CONFLICT, "CONTENT_VERSION_STALE", "Nội dung bài học đã cập nhật.");
         }
@@ -648,75 +1037,27 @@ public class LessonController {
             throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "BLOCK_NOT_GRADABLE", "Block bài giảng/tổng kết không chấm điểm.");
         }
 
+        boolean isOpenBlock = projector.isOpenResponseBlock(block);
+        OpenGradeEvaluation openEval = null;
         boolean ok;
-        String grader = "deterministic";
+        String grader;
         String feedback;
         String verdict = null;
-        String gradeId = null;
         List<String> keyPointsOut = null;
         List<Integer> correctIndices = List.of();
         String selectedOutcome = null;
 
-        if ("short".equals(btype)) {
-            var eval = projector.evaluateShortThreeLevel(block, body.answer());
-            ok = eval.correct();
-            verdict = eval.verdict();
-            grader = eval.grader();
-            feedback = eval.feedback();
-            keyPointsOut = eval.matchedKeyPoints();
-
-            if (!ok && Boolean.TRUE.equals(body.dispute())) {
-                try {
-                    Map<String, Object> aiResp = aiEngine.postJson(
-                            "/internal/lessons/grade-short",
-                            Map.of(
-                                    "lessonId", IdCodec.format("lsn", lid),
-                                    "blockIndex", blockIndex,
-                                    "language", lesson.getOrDefault("language", "vi"),
-                                    "prompt", String.valueOf(block.getOrDefault("question", "")),
-                                    "learnerAnswer", body.answer() == null ? "" : String.valueOf(body.answer()),
-                                    "acceptedAnswers", block.getOrDefault("acceptedAnswers", List.of()),
-                                    "dispute", true
-                            ),
-                            null
-                    );
-                    ok = Boolean.TRUE.equals(aiResp.get("correct"));
-                    verdict = ok ? "got_it" : String.valueOf(aiResp.getOrDefault("verdict", verdict));
-                    grader = "llm_rubric";
-                    feedback = String.valueOf(aiResp.getOrDefault("feedback", "Đã chấm lại theo tiêu chí."));
-                } catch (Exception ex) {
-                    ok = false;
-                    feedback = "Không thể gọi chấm lại AI lúc này. Hãy đối chiếu với đáp án mẫu.";
-                }
-            }
-
-            UUID sagId = UUID.randomUUID();
-            jdbc.sql("""
-                    INSERT INTO core.short_answer_grades (
-                        id, lesson_id, user_id, block_index, content_version, learner_answer,
-                        verdict, correct, grader, key_points, feedback, disputed, dispute_reason
-                    ) VALUES (
-                        :id, :lid, :uid, :bidx, :ver, :ans,
-                        :verdict, :correct, :grader, CAST(:kps AS jsonb), :fb, :disputed, :reason
-                    )
-                    """)
-                    .param("id", sagId)
-                    .param("lid", lid)
-                    .param("uid", principal.userId())
-                    .param("bidx", blockIndex)
-                    .param("ver", currentVersion)
-                    .param("ans", body.answer() == null ? "" : String.valueOf(body.answer()))
-                    .param("verdict", verdict)
-                    .param("correct", ok)
-                    .param("grader", grader)
-                    .param("kps", json.toJson(keyPointsOut))
-                    .param("fb", feedback)
-                    .param("disputed", Boolean.TRUE.equals(body.dispute()))
-                    .param("reason", body.disputeReason())
-                    .update();
-            gradeId = IdCodec.format("sag", sagId);
+        if (isOpenBlock) {
+            // Tier-0 exact match (<1ms, 0 AI calls) or System-1/2 outside any PostgreSQL lock
+            openEval = evaluateOpenBlockOutsideTx(lid, blockIndex, language, block, body.answer(), Boolean.TRUE.equals(body.dispute()));
+            ok = openEval.correct();
+            verdict = openEval.verdict();
+            grader = openEval.grader();
+            feedback = openEval.feedback();
+            keyPointsOut = openEval.passedKeyPoints();
         } else {
             ok = projector.gradeBlock(lid, currentVersion, blockIndex, block, body.answer());
+            grader = "deterministic";
             correctIndices = projector.computeCorrectIndices(lid, currentVersion, blockIndex, block, body.answer());
             selectedOutcome = projector.selectedOutcomeFor(block, body.answer());
             feedback = ok
@@ -728,27 +1069,169 @@ public class LessonController {
                                     : "Chưa chính xác. Hãy xem lại gợi ý và thử lại."));
         }
 
-        // For multi-blank wrong answers, lock `correctIndices` and DO NOT leak remaining answers in `solution`!
-        boolean hideSolutionForRetry = !ok && (projector.isMultiBlank(block) || "speed".equals(btype));
+        final OpenGradeEvaluation finalOpenEval = openEval;
+        final List<Integer> finalCorrectIndices = correctIndices;
+        final String finalSelectedOutcome = selectedOutcome;
+        final String initialFeedback = feedback;
+        final String finalVerdict = verdict;
+        final List<String> finalKeyPointsOut = keyPointsOut;
 
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("blockIndex", blockIndex);
-        out.put("type", btype);
-        out.put("correct", ok);
-        out.put("grader", grader);
-        out.put("feedback", feedback);
-        out.put("solution", hideSolutionForRetry ? null : projector.solutionFor(block));
-        out.put("disputeAllowed", "short".equals(btype) && !ok);
-        if (!correctIndices.isEmpty()) out.put("correctIndices", correctIndices);
-        if (selectedOutcome != null) out.put("outcome", selectedOutcome);
-        if (verdict != null) out.put("verdict", verdict);
-        if (gradeId != null) out.put("gradeId", gradeId);
-        if (keyPointsOut != null) out.put("keyPoints", keyPointsOut);
-        return out;
+        return txTemplate.execute(txStatus -> {
+            String gradeId = null;
+            if (isOpenBlock && finalOpenEval != null) {
+                UUID sagId = UUID.randomUUID();
+                jdbc.sql("""
+                        INSERT INTO core.short_answer_grades (
+                            id, lesson_id, user_id, block_index, content_version, learner_answer,
+                            verdict, correct, grader, key_points, feedback, disputed, dispute_reason,
+                            calibrated_score, sensor_confidence, contradiction_prob, misconception_code,
+                            key_point_checks, escalated_to_llm
+                        ) VALUES (
+                            :id, :lid, :uid, :bidx, :ver, :ans,
+                            :verdict, :correct, :grader, CAST(:kps AS jsonb), :fb, :disputed, :reason,
+                            :cscore, :sconf, :cprob, :mcode, CAST(:kpChecks AS jsonb), :escalated
+                        )
+                        """)
+                        .param("id", sagId)
+                        .param("lid", lid)
+                        .param("uid", uid)
+                        .param("bidx", blockIndex)
+                        .param("ver", currentVersion)
+                        .param("ans", body.answer() == null ? "" : String.valueOf(body.answer()).trim())
+                        .param("verdict", finalVerdict == null ? (ok ? "got_it" : "not_yet") : finalVerdict)
+                        .param("correct", ok)
+                        .param("grader", grader)
+                        .param("kps", json.toJson(finalKeyPointsOut == null ? List.of() : finalKeyPointsOut))
+                        .param("fb", initialFeedback)
+                        .param("disputed", Boolean.TRUE.equals(body.dispute()))
+                        .param("reason", body.disputeReason())
+                        .param("cscore", finalOpenEval.calibratedScore())
+                        .param("sconf", finalOpenEval.sensorConfidence())
+                        .param("cprob", finalOpenEval.contradictionProb())
+                        .param("mcode", finalOpenEval.misconceptionCode())
+                        .param("kpChecks", json.toJson(finalOpenEval.keyPointChecks()))
+                        .param("escalated", finalOpenEval.escalatedToLlm())
+                        .update();
+                gradeId = IdCodec.format("sag", sagId);
+            }
+
+            // 2-Try Graduated Hint: hide solution & unpassed keyPoint texts on first failure; record check event & mistake
+            int[] checkAgg = jdbc.sql("""
+                    SELECT COUNT(*) AS total_cnt,
+                           COUNT(*) FILTER (WHERE correct = FALSE) AS fail_cnt
+                    FROM core.block_check_events
+                    WHERE user_id = :uid AND lesson_id = :lid AND content_version = :ver AND block_index = :bidx
+                    """)
+                    .param("uid", uid)
+                    .param("lid", lid)
+                    .param("ver", currentVersion)
+                    .param("bidx", blockIndex)
+                    .query((rs, rowNum) -> new int[] { rs.getInt("total_cnt"), rs.getInt("fail_cnt") })
+                    .single();
+            int attemptNo = checkAgg[0] + 1;
+            int priorFailures = checkAgg[1];
+            boolean revealSolution = ok || priorFailures >= 1;
+
+            var diag = ok ? null : projector.extractDiagnosticHint(block, body.answer());
+            String misconceptionCode = ok
+                    ? null
+                    : (finalOpenEval != null && finalOpenEval.misconceptionCode() != null
+                            ? finalOpenEval.misconceptionCode()
+                            : (diag == null ? null : diag.misconceptionCode()));
+            String diagnosticHint = ok
+                    ? null
+                    : (finalOpenEval != null && finalOpenEval.diagnosticHint() != null
+                            ? finalOpenEval.diagnosticHint()
+                            : (diag == null ? null : diag.diagnosticHint()));
+
+            String outFeedback = initialFeedback;
+            if (!ok && diagnosticHint != null && (finalSelectedOutcome == null || finalSelectedOutcome.isBlank()) && !isOpenBlock) {
+                outFeedback = diagnosticHint;
+            }
+            if (!ok && !revealSolution && !"multi-blank".equals(btype) && !"speed".equals(btype)) {
+                outFeedback = outFeedback + " (Lần thử 1 — hãy đọc gợi ý hoặc hỏi Sopi rồi thử lại trước khi mở đáp án!)";
+            }
+
+            UUID courseId = (UUID) lesson.get("courseUuid");
+            Integer safeDur = body.durationMs() != null && body.durationMs() > 0
+                    ? Math.min(body.durationMs(), 600_000)
+                    : null;
+            jdbc.sql("""
+                    INSERT INTO core.block_check_events (
+                        id, user_id, course_id, lesson_id, content_version, block_index, block_type,
+                        attempt_no, correct, solution_revealed, duration_ms, misconception_code, answer_json,
+                        calibrated_score, sensor_confidence, grader
+                    ) VALUES (
+                        :id, :uid, :cid, :lid, :ver, :bidx, :btype,
+                        :attNo, :ok, :rev, :dur, :mcode, CAST(:ans AS jsonb),
+                        :cscore, :sconf, :grader
+                    )
+                    """)
+                    .param("id", UUID.randomUUID())
+                    .param("uid", uid)
+                    .param("cid", courseId)
+                    .param("lid", lid)
+                    .param("ver", currentVersion)
+                    .param("bidx", blockIndex)
+                    .param("btype", btype)
+                    .param("attNo", attemptNo)
+                    .param("ok", ok)
+                    .param("rev", !ok && revealSolution)
+                    .param("dur", safeDur)
+                    .param("mcode", misconceptionCode)
+                    .param("ans", json.toJson(body.answer()))
+                    .param("cscore", finalOpenEval == null ? null : finalOpenEval.calibratedScore())
+                    .param("sconf", finalOpenEval == null ? null : finalOpenEval.sensorConfidence())
+                    .param("grader", grader)
+                    .update();
+
+            if (!ok) {
+                UUID primarySkillId = resolvePrimarySkillForBlock(lid, block);
+                upsertLearnerMistake(
+                        uid, courseId, lid, primarySkillId, blockIndex, currentVersion, btype,
+                        misconceptionCode, diagnosticHint, body.answer()
+                );
+            }
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("blockIndex", blockIndex);
+            out.put("type", btype);
+            out.put("correct", ok);
+            out.put("grader", grader);
+            out.put("feedback", outFeedback);
+            out.put("solution", revealSolution ? projector.solutionFor(block) : null);
+            out.put("disputeAllowed", "short".equals(btype) && !ok);
+            out.put("attemptNumber", attemptNo);
+            out.put("retryAllowed", !ok && !revealSolution);
+            out.put("solutionRevealed", !ok && revealSolution);
+            out.put("suggestSopiWrongAnswer", !ok);
+            if (misconceptionCode != null) out.put("misconceptionCode", misconceptionCode);
+            if (diagnosticHint != null) out.put("diagnosticHint", diagnosticHint);
+            if (!finalCorrectIndices.isEmpty()) out.put("correctIndices", finalCorrectIndices);
+            if (finalSelectedOutcome != null) out.put("outcome", finalSelectedOutcome);
+            if (finalVerdict != null) out.put("verdict", finalVerdict);
+            if (gradeId != null) out.put("gradeId", gradeId);
+            if (finalKeyPointsOut != null) out.put("keyPoints", finalKeyPointsOut);
+            if (finalOpenEval != null && !finalOpenEval.keyPointChecks().isEmpty()) {
+                int totalCnt = finalOpenEval.keyPointChecks().size();
+                int passedCnt = (int) finalOpenEval.keyPointChecks().stream()
+                        .filter(m -> Boolean.TRUE.equals(m.get("passed")))
+                        .count();
+                out.put("keyPointSummary", Map.of("passedCount", passedCnt, "totalCount", totalCnt));
+                // 0 Answer Key Leak: only expose per-keyPoint text breakdown on Try 2+ or pass
+                if (ok || revealSolution) {
+                    out.put("keyPointChecks", finalOpenEval.keyPointChecks());
+                }
+            }
+            if (finalOpenEval != null && finalOpenEval.calibratedScore() != null) {
+                out.put("calibratedScore", finalOpenEval.calibratedScore());
+                out.put("sensorConfidence", finalOpenEval.sensorConfidence());
+            }
+            return out;
+        });
     }
 
     @PostMapping("/{lessonId}/grades/{gradeId}/dispute")
-    @Transactional
     public Map<String, Object> disputeShortAnswerGrade(
             @AuthenticationPrincipal AuthPrincipal principal,
             @PathVariable String lessonId,
@@ -759,19 +1242,20 @@ public class LessonController {
         csrf.verify(request);
         rateLimiter.check(request, "grade_dispute", 30, 60);
 
+        UUID uid = principal.userId();
         UUID lid = IdCodec.parse(lessonId, "lsn");
         UUID gid = IdCodec.parse(gradeId, "sag");
-        var lesson = loadOwnedLesson(principal.userId(), lid);
+        var lesson = loadOwnedLesson(uid, lid);
+        String language = String.valueOf(lesson.getOrDefault("language", "vi"));
 
         var gradeRow = jdbc.sql("""
                 SELECT id, block_index, learner_answer, verdict, correct, key_points, feedback, disputed
                 FROM core.short_answer_grades
                 WHERE id = :gid AND lesson_id = :lid AND user_id = :uid
-                FOR UPDATE
                 """)
                 .param("gid", gid)
                 .param("lid", lid)
-                .param("uid", principal.userId())
+                .param("uid", uid)
                 .query((rs, rowNum) -> {
                     Map<String, Object> m = new LinkedHashMap<>();
                     m.put("blockIndex", rs.getInt("block_index"));
@@ -794,56 +1278,57 @@ public class LessonController {
         }
         Map<String, Object> block = privateBlocks.get(blockIndex);
 
-        boolean ok = Boolean.TRUE.equals(gradeRow.get("correct"));
-        String verdict = String.valueOf(gradeRow.get("verdict"));
-        String feedback = String.valueOf(gradeRow.get("feedback"));
-        String grader = "llm_rubric";
-        try {
-            Map<String, Object> aiResp = aiEngine.postJson(
-                    "/internal/lessons/grade-short",
-                    Map.of(
-                            "lessonId", IdCodec.format("lsn", lid),
-                            "blockIndex", blockIndex,
-                            "language", lesson.getOrDefault("language", "vi"),
-                            "prompt", String.valueOf(block.getOrDefault("question", "")),
-                            "learnerAnswer", String.valueOf(gradeRow.get("learnerAnswer")),
-                            "acceptedAnswers", block.getOrDefault("acceptedAnswers", List.of()),
-                            "dispute", true
-                    ),
-                    null
-            );
-            ok = Boolean.TRUE.equals(aiResp.get("correct"));
-            verdict = ok ? "got_it" : String.valueOf(aiResp.getOrDefault("verdict", verdict));
-            feedback = String.valueOf(aiResp.getOrDefault("feedback", "Đã chấm lại theo tiêu chí."));
-        } catch (Exception ex) {
-            feedback = "Không thể gọi chấm lại AI lúc này. Hãy đối chiếu với đáp án mẫu.";
-        }
+        // Execute System-1 + System-2 LLM call OUTSIDE any PostgreSQL lock
+        OpenGradeEvaluation eval = evaluateOpenBlockOutsideTx(
+                lid, blockIndex, language, block, gradeRow.get("learnerAnswer"), true
+        );
 
-        jdbc.sql("""
-                UPDATE core.short_answer_grades
-                SET verdict = :verdict, correct = :correct, grader = :grader,
-                    feedback = :fb, disputed = TRUE, dispute_reason = :reason, updated_at = now()
-                WHERE id = :gid
-                """)
-                .param("verdict", verdict)
-                .param("correct", ok)
-                .param("grader", grader)
-                .param("fb", feedback)
-                .param("reason", body == null ? null : body.reason())
-                .param("gid", gid)
-                .update();
+        return txTemplate.execute(txStatus -> {
+            jdbc.sql("""
+                    UPDATE core.short_answer_grades
+                    SET verdict = :verdict, correct = :correct, grader = :grader,
+                        feedback = :fb, key_points = CAST(:kps AS jsonb),
+                        calibrated_score = :cscore, sensor_confidence = :sconf,
+                        contradiction_prob = :cprob, misconception_code = :mcode,
+                        key_point_checks = CAST(:kpChecks AS jsonb), escalated_to_llm = :escalated,
+                        disputed = TRUE, dispute_reason = :reason, updated_at = now()
+                    WHERE id = :gid AND lesson_id = :lid AND user_id = :uid
+                    """)
+                    .param("verdict", eval.verdict())
+                    .param("correct", eval.correct())
+                    .param("grader", eval.grader())
+                    .param("fb", eval.feedback())
+                    .param("kps", json.toJson(eval.passedKeyPoints()))
+                    .param("cscore", eval.calibratedScore())
+                    .param("sconf", eval.sensorConfidence())
+                    .param("cprob", eval.contradictionProb())
+                    .param("mcode", eval.misconceptionCode())
+                    .param("kpChecks", json.toJson(eval.keyPointChecks()))
+                    .param("escalated", eval.escalatedToLlm())
+                    .param("reason", body == null ? null : body.reason())
+                    .param("gid", gid)
+                    .param("lid", lid)
+                    .param("uid", uid)
+                    .update();
 
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("gradeId", IdCodec.format("sag", gid));
-        out.put("blockIndex", blockIndex);
-        out.put("verdict", verdict);
-        out.put("correct", ok);
-        out.put("grader", grader);
-        out.put("feedback", feedback);
-        out.put("keyPoints", gradeRow.get("keyPoints"));
-        out.put("disputed", true);
-        out.put("solution", projector.solutionFor(block));
-        return out;
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("gradeId", IdCodec.format("sag", gid));
+            out.put("blockIndex", blockIndex);
+            out.put("verdict", eval.verdict());
+            out.put("correct", eval.correct());
+            out.put("grader", eval.grader());
+            out.put("feedback", eval.feedback());
+            out.put("keyPoints", eval.passedKeyPoints());
+            if (!eval.keyPointChecks().isEmpty()) {
+                out.put("keyPointChecks", eval.keyPointChecks());
+                int passedCnt = (int) eval.keyPointChecks().stream()
+                        .filter(m -> Boolean.TRUE.equals(m.get("passed"))).count();
+                out.put("keyPointSummary", Map.of("passedCount", passedCnt, "totalCount", eval.keyPointChecks().size()));
+            }
+            out.put("disputed", true);
+            out.put("solution", projector.solutionFor(block));
+            return out;
+        });
     }
 
     private Map<String, Object> loadOwnedLesson(UUID userId, UUID lessonId) {
@@ -880,5 +1365,269 @@ public class LessonController {
                 })
                 .optional()
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "LESSON_NOT_FOUND", "Không tìm thấy bài học."));
+    }
+
+    private UUID resolvePrimarySkillForBlock(UUID lessonId, Map<String, Object> block) {
+        String conceptKey = projector.extractConceptKey(block);
+        if (conceptKey != null) {
+            var matched = jdbc.sql("""
+                    SELECT s.id FROM core.lesson_skills ls
+                    JOIN core.skills s ON s.id = ls.skill_id
+                    WHERE ls.lesson_id = :lid AND s.skill_key = :ckey
+                    LIMIT 1
+                    """)
+                    .param("lid", lessonId)
+                    .param("ckey", conceptKey)
+                    .query(UUID.class)
+                    .optional();
+            if (matched.isPresent()) return matched.get();
+        }
+        return jdbc.sql("""
+                SELECT skill_id FROM core.lesson_skills
+                WHERE lesson_id = :lid
+                LIMIT 1
+                """)
+                .param("lid", lessonId)
+                .query(UUID.class)
+                .optional()
+                .orElse(null);
+    }
+
+    private void upsertLearnerMistake(
+            UUID userId,
+            UUID courseId,
+            UUID lessonId,
+            UUID skillId,
+            int blockIndex,
+            int contentVersion,
+            String blockType,
+            String misconceptionCode,
+            String misconceptionNote,
+            Object wrongAnswer
+    ) {
+        String safeCode = misconceptionCode == null ? null : (misconceptionCode.length() > 64 ? misconceptionCode.substring(0, 64) : misconceptionCode);
+        jdbc.sql("""
+                INSERT INTO core.learner_mistakes (
+                    id, user_id, course_id, lesson_id, skill_id, block_index, content_version,
+                    block_type, misconception_code, misconception_note, wrong_answer_json,
+                    error_count, consecutive_correct, status, last_seen_at
+                ) VALUES (
+                    :id, :uid, :cid, :lid, :sid, :bidx, :ver,
+                    :btype, :mcode, :mnote, CAST(:wans AS jsonb),
+                    1, 0, 'open', now()
+                )
+                ON CONFLICT (user_id, lesson_id, content_version, block_index) DO UPDATE SET
+                    skill_id = COALESCE(EXCLUDED.skill_id, core.learner_mistakes.skill_id),
+                    misconception_code = COALESCE(EXCLUDED.misconception_code, core.learner_mistakes.misconception_code),
+                    misconception_note = COALESCE(EXCLUDED.misconception_note, core.learner_mistakes.misconception_note),
+                    wrong_answer_json = EXCLUDED.wrong_answer_json,
+                    error_count = core.learner_mistakes.error_count + 1,
+                    consecutive_correct = 0,
+                    status = 'open',
+                    resolved_at = NULL,
+                    last_seen_at = now()
+                """)
+                .param("id", UUID.randomUUID())
+                .param("uid", userId)
+                .param("cid", courseId)
+                .param("lid", lessonId)
+                .param("sid", skillId)
+                .param("bidx", blockIndex)
+                .param("ver", contentVersion)
+                .param("btype", blockType)
+                .param("mcode", safeCode)
+                .param("mnote", misconceptionNote)
+                .param("wans", json.toJson(wrongAnswer))
+                .update();
+    }
+
+    private record OpenGradeEvaluation(
+            boolean correct,
+            String verdict,
+            String grader,
+            String feedback,
+            List<String> passedKeyPoints,
+            Double calibratedScore,
+            Double sensorConfidence,
+            Double contradictionProb,
+            String misconceptionCode,
+            String diagnosticHint,
+            List<Map<String, Object>> keyPointChecks,
+            boolean escalatedToLlm
+    ) {}
+
+    private List<Map<String, Object>> buildAllPassedChecks(List<String> keyPoints) {
+        List<Map<String, Object>> checks = new ArrayList<>();
+        for (int i = 0; i < keyPoints.size(); i++) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("index", i);
+            item.put("text", keyPoints.get(i));
+            item.put("probability", 1.0);
+            item.put("passed", true);
+            checks.add(item);
+        }
+        return checks;
+    }
+
+    private OpenGradeEvaluation findCachedOpenGrade(
+            UUID uid,
+            UUID lid,
+            int contentVersion,
+            int blockIndex,
+            String learnerAnswer
+    ) {
+        return jdbc.sql("""
+                SELECT correct, verdict, grader, feedback, key_points,
+                       calibrated_score, sensor_confidence, contradiction_prob,
+                       misconception_code, key_point_checks, escalated_to_llm
+                FROM core.short_answer_grades
+                WHERE user_id = :uid AND lesson_id = :lid AND content_version = :ver
+                  AND block_index = :bidx AND learner_answer = :ans
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """)
+                .param("uid", uid)
+                .param("lid", lid)
+                .param("ver", contentVersion)
+                .param("bidx", blockIndex)
+                .param("ans", learnerAnswer)
+                .query((rs, rowNum) -> {
+                    List<String> kps = json.fromJson(rs.getString("key_points"), new TypeReference<List<String>>() {});
+                    List<Map<String, Object>> kpChecks = json.fromJson(
+                            rs.getString("key_point_checks"),
+                            new TypeReference<List<Map<String, Object>>>() {}
+                    );
+                    return new OpenGradeEvaluation(
+                            rs.getBoolean("correct"),
+                            rs.getString("verdict"),
+                            rs.getString("grader"),
+                            rs.getString("feedback"),
+                            kps == null ? List.of() : kps,
+                            rs.getObject("calibrated_score", Double.class),
+                            rs.getObject("sensor_confidence", Double.class),
+                            rs.getObject("contradiction_prob", Double.class),
+                            rs.getString("misconception_code"),
+                            null,
+                            kpChecks == null ? List.of() : kpChecks,
+                            rs.getBoolean("escalated_to_llm")
+                    );
+                })
+                .optional()
+                .orElse(null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private OpenGradeEvaluation evaluateOpenBlockOutsideTx(
+            UUID lessonId,
+            int blockIndex,
+            String language,
+            Map<String, Object> block,
+            Object answer,
+            boolean dispute
+    ) {
+        String btype = String.valueOf(block.getOrDefault("type", "short"));
+        List<String> keyPoints = projector.extractKeyPoints(block);
+        if (!dispute && projector.gradeOpenExact(block, answer)) {
+            return new OpenGradeEvaluation(
+                    true, "got_it", "exact", "Chính xác!", keyPoints,
+                    1.0, 1.0, 0.0, null, null, buildAllPassedChecks(keyPoints), false
+            );
+        }
+
+        String rawAnswer = answer == null ? "" : String.valueOf(answer).trim();
+        if (rawAnswer.isEmpty() && !dispute) {
+            return new OpenGradeEvaluation(
+                    false, "not_yet", "deterministic",
+                    "en".equals(language) ? "Answer is empty." : "Câu trả lời đang để trống.",
+                    List.of(), 0.0, 1.0, 0.0, "EMPTY_ANSWER", null, List.of(), false
+            );
+        }
+
+        try {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("lessonId", IdCodec.format("lsn", lessonId));
+            payload.put("blockIndex", blockIndex);
+            payload.put("language", "en".equals(language) ? "en" : "vi");
+            payload.put("blockType", "blank".equals(btype) ? "blank" : "short");
+            payload.put("prompt", projector.extractOpenPrompt(block));
+            payload.put("learnerAnswer", rawAnswer);
+            payload.put("acceptedAnswers", projector.extractAcceptedAnswers(block));
+            payload.put("keyPoints", keyPoints);
+            if (block.get("distractorDiagnostics") instanceof List<?> diags) {
+                payload.put("distractorDiagnostics", diags);
+            }
+            payload.put("dispute", dispute);
+
+            Map<String, Object> aiResp = aiEngine.postJson(
+                    "/internal/lessons/grade-short",
+                    payload,
+                    null,
+                    Duration.ofSeconds(3)
+            );
+            boolean ok = Boolean.TRUE.equals(aiResp.get("correct"));
+            String verdict = String.valueOf(aiResp.getOrDefault("verdict", ok ? "got_it" : "not_yet"));
+            String method = String.valueOf(aiResp.getOrDefault("method", "jev_system1"));
+            String grader = switch (method) {
+                case "llm_dispute" -> "llm_rubric";
+                default -> method;
+            };
+            String feedback = String.valueOf(aiResp.getOrDefault("feedback", ok ? "Chính xác!" : "Chưa khớp tiêu chí."));
+            List<String> passedKps = aiResp.get("keyPoints") instanceof List<?> rawKps
+                    ? rawKps.stream().map(String::valueOf).toList()
+                    : List.of();
+            Double cScore = aiResp.get("calibratedScore") instanceof Number n ? n.doubleValue() : null;
+            Double sConf = aiResp.get("sensorConfidence") instanceof Number n ? n.doubleValue() : null;
+            Double cProb = aiResp.get("contradictionProb") instanceof Number n ? n.doubleValue() : null;
+            String mCode = aiResp.get("misconceptionCode") == null ? null : String.valueOf(aiResp.get("misconceptionCode"));
+            String dHint = aiResp.get("diagnosticHint") == null ? null : String.valueOf(aiResp.get("diagnosticHint"));
+            List<Map<String, Object>> kpChecks = aiResp.get("keyPointChecks") instanceof List<?> rawChecks
+                    ? rawChecks.stream()
+                            .filter(Map.class::isInstance)
+                            .map(m -> (Map<String, Object>) m)
+                            .toList()
+                    : List.of();
+            boolean escalated = Boolean.TRUE.equals(aiResp.get("escalatedToLlm"));
+            return new OpenGradeEvaluation(
+                    ok, verdict, grader, feedback, passedKps,
+                    cScore, sConf, cProb, mCode, dHint, kpChecks, escalated
+            );
+        } catch (Exception ex) {
+            if ("short".equals(btype)) {
+                var eval = projector.evaluateShortThreeLevel(block, answer);
+                return new OpenGradeEvaluation(
+                        eval.correct(),
+                        eval.verdict(),
+                        dispute ? "fallback" : eval.grader(),
+                        dispute
+                                ? "Không thể gọi chấm lại AI lúc này. Hãy đối chiếu với đáp án mẫu."
+                                : eval.feedback(),
+                        eval.matchedKeyPoints(),
+                        null, null, null, null, null, List.of(), false
+                );
+            }
+            boolean ok = projector.gradeBlank(block, answer);
+            return new OpenGradeEvaluation(
+                    ok, ok ? "got_it" : "not_yet", "deterministic",
+                    ok ? "Chính xác!" : "Chưa chính xác. Hãy xem lại gợi ý và thử lại.",
+                    List.of(), null, null, null, null, null, List.of(), false
+            );
+        }
+    }
+
+    private void incrementMistakeResolvedProgress(UUID userId, UUID lessonId, int contentVersion, int blockIndex) {
+        jdbc.sql("""
+                UPDATE core.learner_mistakes
+                SET consecutive_correct = consecutive_correct + 1,
+                    status = CASE WHEN consecutive_correct + 1 >= 2 THEN 'resolved' ELSE status END,
+                    resolved_at = CASE WHEN consecutive_correct + 1 >= 2 THEN now() ELSE resolved_at END,
+                    last_seen_at = now()
+                WHERE user_id = :uid AND lesson_id = :lid AND content_version = :ver
+                  AND block_index = :bidx AND status = 'open'
+                """)
+                .param("uid", userId)
+                .param("lid", lessonId)
+                .param("ver", contentVersion)
+                .param("bidx", blockIndex)
+                .update();
     }
 }

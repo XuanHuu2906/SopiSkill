@@ -358,6 +358,26 @@ paths:
         "401":
           $ref: "#/components/responses/InternalUnauthorized"
 
+  /internal/concepts/index-and-match:
+    post:
+      summary: Index course Q-Matrix concepts into `rag.learner_concept_vectors` and match prior courses >= `minSimilarity`
+      tags: [rag, concepts]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConceptIndexMatchRequest"
+      responses:
+        "200":
+          description: Indexed concept count and prior-course transfer matches
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConceptIndexMatchResponse"
+        "401":
+          $ref: "#/components/responses/InternalUnauthorized"
+
   /internal/rag/courses/{courseId}:
     delete:
       summary: Cascade delete course-scoped rag links/chunks when a course is deleted
@@ -654,6 +674,10 @@ components:
         language:
           type: string
           enum: [vi, en]
+        blockType:
+          type: string
+          enum: [short, blank]
+          default: short
         prompt:
           type: string
         learnerAnswer:
@@ -663,6 +687,15 @@ components:
           type: array
           items:
             type: string
+        keyPoints:
+          type: array
+          items:
+            type: string
+        distractorDiagnostics:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
         modelAnswer:
           type: [string, "null"]
         rubric:
@@ -670,6 +703,23 @@ components:
         dispute:
           type: boolean
           default: false
+        strictMode:
+          type: boolean
+          default: false
+
+    KeyPointCheckOut:
+      type: object
+      required: [index, text, probability, passed]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        text:
+          type: string
+        probability:
+          type: number
+        passed:
+          type: boolean
 
     GradeShortResponse:
       type: object
@@ -688,7 +738,24 @@ components:
           type: string
         method:
           type: string
-          enum: [exact, semantic_rubric, llm_dispute, fallback]
+          enum: [exact, jev_system1, jev_llm_cascade, llm_dispute, semantic_rubric, fallback]
+        calibratedScore:
+          type: [number, "null"]
+        sensorConfidence:
+          type: [number, "null"]
+        contradictionProb:
+          type: [number, "null"]
+        misconceptionCode:
+          type: [string, "null"]
+        diagnosticHint:
+          type: [string, "null"]
+        keyPointChecks:
+          type: array
+          items:
+            $ref: "#/components/schemas/KeyPointCheckOut"
+        escalatedToLlm:
+          type: boolean
+          default: false
         usage:
           $ref: "#/components/schemas/LlmUsageOut"
 
@@ -741,6 +808,9 @@ components:
               items:
                 type: object
                 description: Public-safe block projection without answerIndex/acceptedAnswers/answer_key/solution.
+        diagnosticContext:
+          type: ["object", "null"]
+          description: Sanitized open mistakes and top weak concepts without answer keys.
         history:
           type: array
           items:
@@ -986,3 +1056,26 @@ components:
           type: boolean
         duplicate:
           type: boolean
+
+    ConceptIndexMatchRequest:
+      type: object
+      required: [userId, courseId]
+      properties:
+        userId: { type: string }
+        courseId: { type: string }
+        courseTitle: { type: string }
+        minSimilarity: { type: number, default: 0.82 }
+        concepts:
+          type: array
+          items:
+            type: object
+
+    ConceptIndexMatchResponse:
+      type: object
+      required: [indexedCount, matches]
+      properties:
+        indexedCount: { type: integer }
+        matches:
+          type: array
+          items:
+            type: object

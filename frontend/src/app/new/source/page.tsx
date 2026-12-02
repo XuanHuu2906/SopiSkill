@@ -22,7 +22,30 @@ import { Card } from "@/components/ui/Card";
 import { TextInput } from "@/components/ui/Field";
 import Icon from "@/components/ui/Icon";
 
-const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_DOC_BYTES = 25 * 1024 * 1024;
+
+const ACCEPTED_FILE_EXTENSIONS = [".pdf", ".md", ".markdown", ".txt", ".docx", ".epub"] as const;
+
+function resolveDocumentMime(file: File): string | null {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
+  if (lower.endsWith(".txt")) return "text/plain";
+  if (lower.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  if (lower.endsWith(".epub")) return "application/epub+zip";
+  const ct = (file.type || "").toLowerCase();
+  if (
+    ct === "application/pdf" ||
+    ct === "text/markdown" ||
+    ct === "text/x-markdown" ||
+    ct === "text/plain" ||
+    ct === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+    ct === "application/epub+zip"
+  ) {
+    return ct === "text/x-markdown" ? "text/markdown" : ct;
+  }
+  return null;
+}
 
 const LANGUAGES: { value: CourseLanguage; label: string }[] = [
   { value: "vi", label: "Tiếng Việt" },
@@ -41,6 +64,8 @@ export default function NewCourseFromSourcePage() {
 
   const [courseTopic, setCourseTopic] = useState("");
   const [language, setLanguage] = useState<CourseLanguage>("vi");
+  const [selectedAnchors, setSelectedAnchors] = useState<string[]>([]);
+  const [sectionsInitialized, setSectionsInitialized] = useState(false);
   const [creatingCourse, setCreatingCourse] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -85,15 +110,26 @@ export default function NewCourseFromSourcePage() {
     }
   }, [sourceQuery.data?.suggestedTopic, sourceQuery.data?.title, courseTopic]);
 
+  useEffect(() => {
+    const sections = sourceQuery.data?.brief?.sections ?? [];
+    if (sections.length > 0 && !sectionsInitialized) {
+      setSelectedAnchors(sections.map((s) => s.anchor));
+      setSectionsInitialized(true);
+    }
+  }, [sourceQuery.data?.brief?.sections, sectionsInitialized]);
+
   async function handleFileUpload(file: File | null) {
     if (!file) return;
     setUploadError(null);
-    if (file.type && file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
-      setUploadError("Chỉ hỗ trợ tệp PDF (application/pdf).");
+    const resolvedMime = resolveDocumentMime(file);
+    if (!resolvedMime) {
+      setUploadError(
+        `Chỉ hỗ trợ các định dạng: ${ACCEPTED_FILE_EXTENSIONS.join(", ")}.`
+      );
       return;
     }
-    if (file.size <= 0 || file.size > MAX_PDF_BYTES) {
-      setUploadError("Dung lượng PDF phải lớn hơn 0 và không vượt quá 25 MB.");
+    if (file.size <= 0 || file.size > MAX_DOC_BYTES) {
+      setUploadError("Dung lượng tệp phải lớn hơn 0 và không vượt quá 25 MB.");
       return;
     }
 
@@ -101,10 +137,12 @@ export default function NewCourseFromSourcePage() {
     setUploading(true);
     setSourceId(null);
     setCourseTopic("");
+    setSelectedAnchors([]);
+    setSectionsInitialized(false);
     try {
       const presigned = await presignSourceUpload({
         filename: file.name,
-        contentType: "application/pdf",
+        contentType: resolvedMime,
         byteSize: file.size,
         title: titleInput.trim() || undefined,
       });
@@ -118,10 +156,25 @@ export default function NewCourseFromSourcePage() {
     }
   }
 
+  function toggleSectionAnchor(anchor: string) {
+    setSelectedAnchors((prev) =>
+      prev.includes(anchor) ? prev.filter((a) => a !== anchor) : [...prev, anchor]
+    );
+  }
+
   async function handleCreateCourse() {
     if (!sourceId) return;
     const topic = (courseTopic || sourceQuery.data?.suggestedTopic || sourceQuery.data?.title || "").trim();
     if (!topic) return;
+    const allSections = sourceQuery.data?.brief?.sections ?? [];
+    if (allSections.length > 0 && selectedAnchors.length === 0) {
+      setCreateError("Hãy chọn ít nhất 1 chương/mục trong tài liệu để tạo khóa học.");
+      return;
+    }
+    const scopedAnchors =
+      allSections.length > 0 && selectedAnchors.length < allSections.length
+        ? selectedAnchors
+        : undefined;
     setCreatingCourse(true);
     setCreateError(null);
     try {
@@ -131,6 +184,7 @@ export default function NewCourseFromSourcePage() {
           topic,
           language,
           sourceId,
+          ...(scopedAnchors ? { selectedSectionAnchors: scopedAnchors } : {}),
           clientCourseId: newClientId("cc"),
         },
       });
@@ -162,8 +216,8 @@ export default function NewCourseFromSourcePage() {
         Tạo khóa học từ tài liệu
       </h1>
       <p className="lede" style={{ marginBottom: 24 }}>
-        Tải lên tệp PDF (tối đa 25 MB). Hệ thống sẽ trích xuất nội dung, tóm tắt cấu trúc tài liệu
-        và biên soạn khóa học bám sát nguồn gốc.
+        Tải lên PDF, Word (.docx), EPUB, Markdown (.md) hoặc văn bản (.txt), tối đa 25 MB. Hệ
+        thống sẽ trích xuất cấu trúc để bạn chọn đúng chương/mục muốn học.
       </p>
 
       <Card style={{ marginBottom: 20 }}>
@@ -171,7 +225,7 @@ export default function NewCourseFromSourcePage() {
           id="source-title-input"
           label="Tên tài liệu (tùy chọn)"
           type="text"
-          placeholder="Để trống để dùng tên tệp PDF"
+          placeholder="Để trống để dùng tên tệp"
           value={titleInput}
           maxLength={180}
           onChange={(e) => setTitleInput(e.target.value)}
@@ -180,12 +234,12 @@ export default function NewCourseFromSourcePage() {
 
         <div className="field" style={{ marginTop: 14 }}>
           <label htmlFor="pdf-upload-input" className="field-label">
-            Chọn tệp PDF (tối đa 25 MB)
+            Chọn tệp tài liệu (.pdf, .docx, .epub, .md, .txt — tối đa 25 MB)
           </label>
           <input
             id="pdf-upload-input"
             type="file"
-            accept="application/pdf,.pdf"
+            accept="application/pdf,.pdf,text/markdown,.md,.markdown,text/plain,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.docx,application/epub+zip,.epub"
             disabled={uploading}
             onChange={(e) => {
               const file = e.target.files?.[0] ?? null;
@@ -211,7 +265,7 @@ export default function NewCourseFromSourcePage() {
 
         {uploading && (
           <p className="muted" role="status" style={{ marginTop: 12 }}>
-            Đang tải PDF trực tiếp lên kho lưu trữ và gửi yêu cầu phân tích…
+            Đang tải tài liệu lên kho lưu trữ và gửi yêu cầu phân tích…
           </p>
         )}
 
@@ -306,17 +360,82 @@ export default function NewCourseFromSourcePage() {
 
               {brief.sections.length > 0 && (
                 <div>
-                  <h3 style={{ fontSize: 15, fontWeight: 700, margin: "0 0 6px" }}>
-                    Cấu trúc tài liệu ({brief.sections.length} mục)
-                  </h3>
-                  <ol style={{ margin: 0, paddingLeft: 20, color: "var(--ink-2)", display: "grid", gap: 4 }}>
-                    {brief.sections.slice(0, 8).map((sec, idx) => (
-                      <li key={`${sec.anchor}-${idx}`}>
-                        <strong style={{ color: "var(--ink)" }}>{sec.heading}</strong>
-                        {sec.gist ? ` — ${sec.gist}` : ""}
-                      </li>
-                    ))}
-                  </ol>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      flexWrap: "wrap",
+                      marginBottom: 8,
+                    }}
+                  >
+                    <h3 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>
+                      Chọn chương / mục muốn học ({selectedAnchors.length}/{brief.sections.length})
+                    </h3>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="quick-chip"
+                        disabled={creatingCourse}
+                        onClick={() => setSelectedAnchors(brief.sections.map((s) => s.anchor))}
+                      >
+                        Chọn tất cả
+                      </button>
+                      <button
+                        type="button"
+                        className="quick-chip"
+                        disabled={creatingCourse}
+                        onClick={() => setSelectedAnchors([])}
+                      >
+                        Bỏ chọn
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="Chọn chương hoặc mục trong tài liệu"
+                    style={{
+                      display: "grid",
+                      gap: 6,
+                      maxHeight: 280,
+                      overflowY: "auto",
+                      padding: 10,
+                      borderRadius: "var(--radius-md)",
+                      border: "1px solid var(--line)",
+                      background: "var(--surface-2)",
+                    }}
+                  >
+                    {brief.sections.map((sec, idx) => {
+                      const checked = selectedAnchors.includes(sec.anchor);
+                      return (
+                        <label
+                          key={`${sec.anchor}-${idx}`}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 10,
+                            padding: "6px 8px",
+                            borderRadius: "var(--radius-sm)",
+                            cursor: "pointer",
+                            background: checked ? "var(--wash)" : "transparent",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={creatingCourse}
+                            onChange={() => toggleSectionAnchor(sec.anchor)}
+                            style={{ marginTop: 3 }}
+                          />
+                          <span style={{ color: "var(--ink-2)", fontSize: 14, lineHeight: 1.45 }}>
+                            <strong style={{ color: "var(--ink)" }}>{sec.heading}</strong>
+                            {sec.gist ? ` — ${sec.gist}` : ""}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>

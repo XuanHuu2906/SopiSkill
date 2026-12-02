@@ -36,7 +36,8 @@ export async function enqueueOfflineAttempt(params: {
   courseId: string | null;
   lessonTitle: string;
   contentVersion: number;
-  answers: { index: number; answer: unknown }[];
+  answers: { index: number; answer: unknown; durationMs?: number }[];
+  totalDurationMs?: number;
 }): Promise<OutboxAttemptRecord> {
   const now = Date.now();
   const record: OutboxAttemptRecord = {
@@ -47,6 +48,7 @@ export async function enqueueOfflineAttempt(params: {
     lessonTitle: params.lessonTitle,
     contentVersion: params.contentVersion,
     answers: params.answers,
+    totalDurationMs: params.totalDurationMs,
     attempts: 0,
     nextRetryAt: now,
     createdAt: now,
@@ -115,6 +117,7 @@ export async function flushOutboxAttempts(
               clientAttemptId: item.clientAttemptId,
               contentVersion: item.contentVersion,
               answers: item.answers,
+              ...(item.totalDurationMs != null ? { totalDurationMs: item.totalDurationMs } : {}),
             },
           },
         );

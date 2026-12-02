@@ -3,12 +3,14 @@ package com.sopiskill.core.gamification;
 import com.sopiskill.core.common.ApiException;
 import com.sopiskill.core.common.IdCodec;
 import com.sopiskill.core.config.SopiProperties;
+import com.sopiskill.core.review.BayesianMasteryService;
 import com.sopiskill.core.security.AuthPrincipal;
 import com.sopiskill.core.security.CsrfValidator;
 import com.sopiskill.core.security.RateLimiterService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +38,7 @@ public class GamificationController {
     private final SopiProperties props;
     private final GamificationService gamification;
     private final LeagueService leagueService;
+    private final BayesianMasteryService bayesianMastery;
     private final CsrfValidator csrf;
     private final RateLimiterService rateLimiter;
 
@@ -44,6 +47,7 @@ public class GamificationController {
             SopiProperties props,
             GamificationService gamification,
             LeagueService leagueService,
+            BayesianMasteryService bayesianMastery,
             CsrfValidator csrf,
             RateLimiterService rateLimiter
     ) {
@@ -51,6 +55,7 @@ public class GamificationController {
         this.props = props;
         this.gamification = gamification;
         this.leagueService = leagueService;
+        this.bayesianMastery = bayesianMastery;
         this.csrf = csrf;
         this.rateLimiter = rateLimiter;
     }
@@ -257,5 +262,128 @@ public class GamificationController {
                 })
                 .optional()
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "USER_NOT_FOUND", "Tài khoản không tồn tại."));
+    }
+
+    /**
+     * Phase 11D Cross-Course Open Learner Model Knowledge Map & Mistake Notebook.
+     */
+    @GetMapping("/v1/me/knowledge-map")
+    public Map<String, Object> knowledgeMap(@AuthenticationPrincipal AuthPrincipal principal) {
+        UUID uid = principal.userId();
+        Instant now = Instant.now();
+
+        List<Map<String, Object>> concepts = jdbc.sql("""
+                SELECT s.id, s.skill_key, s.title, s.bloom_level, s.transfer_similarity,
+                       c.id AS course_id, c.topic AS course_title,
+                       COALESCE(sm.alpha, 1.0) AS alpha,
+                       COALESCE(sm.beta, 1.5) AS beta,
+                       COALESCE(sm.effective_evidence, 0.0) AS effective_evidence,
+                       COALESCE(sm.stability, 1.0) AS stability,
+                       COALESCE(sm.attempts, 0) AS attempts,
+                       sm.last_review_at,
+                       (SELECT COUNT(*) FROM core.learner_mistakes lm
+                        WHERE lm.user_id = :uid AND lm.skill_id = s.id AND lm.status = 'open') AS open_mistakes_count
+                FROM core.skills s
+                JOIN core.courses c ON c.id = s.course_id
+                LEFT JOIN core.skill_mastery sm ON sm.skill_id = s.id AND sm.user_id = :uid
+                WHERE c.user_id = :uid
+                ORDER BY c.created_at DESC, s.order_index ASC, s.skill_key ASC
+                LIMIT 200
+                """)
+                .param("uid", uid)
+                .query((rs, rowNum) -> {
+                    int attempts = rs.getInt("attempts");
+                    double alpha = rs.getDouble("alpha");
+                    double beta = rs.getDouble("beta");
+                    double ev = rs.getDouble("effective_evidence");
+                    double stability = rs.getDouble("stability");
+                    var lrTs = rs.getTimestamp("last_review_at");
+                    int openMistakes = rs.getInt("open_mistakes_count");
+
+                    double proficiency = alpha + beta > 0.0 ? alpha / (alpha + beta) : 0.0;
+                    double retrievability = attempts > 0
+                            ? bayesianMastery.computeLiveRetrievability(stability, lrTs == null ? null : lrTs.toInstant(), now)
+                            : 0.0;
+                    double effectiveMastery = attempts > 0 ? proficiency * retrievability : 0.0;
+                    double confidence = ev / (ev + 4.0);
+                    String olmState = BayesianMasteryService.classifyOlmState(
+                            attempts, proficiency, retrievability, ev, openMistakes);
+
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("skillId", IdCodec.format("skl", rs.getObject("id", UUID.class)));
+                    m.put("skillKey", rs.getString("skill_key"));
+                    m.put("title", rs.getString("title"));
+                    m.put("bloomLevel", rs.getString("bloom_level"));
+                    m.put("courseId", IdCodec.format("crs", rs.getObject("course_id", UUID.class)));
+                    m.put("courseTitle", rs.getString("course_title"));
+                    m.put("proficiencyScore", Math.round(proficiency * 1000.0) / 1000.0);
+                    m.put("retrievability", Math.round(retrievability * 1000.0) / 1000.0);
+                    m.put("effectiveMastery", Math.round(effectiveMastery * 1000.0) / 1000.0);
+                    m.put("confidence", Math.round(confidence * 1000.0) / 1000.0);
+                    m.put("stability", Math.round(stability * 100.0) / 100.0);
+                    m.put("olmState", olmState);
+                    m.put("attempts", attempts);
+                    m.put("openMistakesCount", openMistakes);
+                    Double transferSim = rs.getObject("transfer_similarity") == null
+                            ? null : rs.getDouble("transfer_similarity");
+                    m.put("transferSimilarity", transferSim);
+                    return m;
+                })
+                .list();
+
+        List<Map<String, Object>> mistakes = jdbc.sql("""
+                SELECT lm.id, lm.course_id, c.topic AS course_title,
+                       lm.lesson_id, l.title AS lesson_title, s.title AS concept_title,
+                       lm.block_index, lm.block_type, lm.misconception_code, lm.misconception_note,
+                       lm.error_count, lm.consecutive_correct, lm.status, lm.last_seen_at
+                FROM core.learner_mistakes lm
+                JOIN core.courses c ON c.id = lm.course_id
+                JOIN core.lessons l ON l.id = lm.lesson_id
+                LEFT JOIN core.skills s ON s.id = lm.skill_id
+                WHERE lm.user_id = :uid
+                ORDER BY (lm.status = 'open') DESC, lm.last_seen_at DESC
+                LIMIT 50
+                """)
+                .param("uid", uid)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", IdCodec.format("mst", rs.getObject("id", UUID.class)));
+                    m.put("courseId", IdCodec.format("crs", rs.getObject("course_id", UUID.class)));
+                    m.put("courseTitle", rs.getString("course_title"));
+                    m.put("lessonId", IdCodec.format("lsn", rs.getObject("lesson_id", UUID.class)));
+                    m.put("lessonTitle", rs.getString("lesson_title"));
+                    m.put("conceptTitle", rs.getString("concept_title"));
+                    m.put("blockIndex", rs.getInt("block_index"));
+                    m.put("blockType", rs.getString("block_type"));
+                    m.put("misconceptionCode", rs.getString("misconception_code"));
+                    m.put("misconceptionNote", rs.getString("misconception_note"));
+                    m.put("errorCount", rs.getInt("error_count"));
+                    m.put("consecutiveCorrect", rs.getInt("consecutive_correct"));
+                    m.put("status", rs.getString("status"));
+                    var ls = rs.getTimestamp("last_seen_at");
+                    m.put("lastSeenAt", ls == null ? null : ls.toInstant().toString());
+                    return m;
+                })
+                .list();
+
+        long masteredCount = concepts.stream().filter(c -> "mastered".equals(c.get("olmState"))).count();
+        long rustyCount = concepts.stream().filter(c -> "rusty".equals(c.get("olmState"))).count();
+        long strugglingCount = concepts.stream().filter(c -> "struggling".equals(c.get("olmState"))).count();
+        long unseenCount = concepts.stream().filter(c -> "unseen".equals(c.get("olmState"))).count();
+        long openMistakesCount = mistakes.stream().filter(m -> "open".equals(m.get("status"))).count();
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("totalConcepts", concepts.size());
+        summary.put("masteredCount", masteredCount);
+        summary.put("rustyCount", rustyCount);
+        summary.put("strugglingCount", strugglingCount);
+        summary.put("unseenCount", unseenCount);
+        summary.put("openMistakesCount", openMistakesCount);
+
+        return Map.of(
+                "summary", summary,
+                "concepts", concepts,
+                "mistakes", mistakes
+        );
     }
 }

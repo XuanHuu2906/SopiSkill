@@ -85,6 +85,8 @@ export const VI_DICT = {
   "notifications.title": "Trung tâm thông báo",
   "notifications.markAll": "Đọc tất cả",
   "notifications.empty": "Chưa có thông báo mới nào.",
+  "grade.keyPointsTouched": "Đã chạm {passed}/{total} ý cốt lõi",
+  "grade.keyPointChecklist": "Bóc tách ý cốt lõi",
 } as const;
 
 export type I18nKey = keyof typeof VI_DICT;
@@ -147,6 +149,8 @@ export const EN_DICT: Record<I18nKey, string> = {
   "notifications.title": "Notification Center",
   "notifications.markAll": "Mark all read",
   "notifications.empty": "No notifications yet.",
+  "grade.keyPointsTouched": "Covered {passed}/{total} core points",
+  "grade.keyPointChecklist": "Core concept breakdown",
 };
 
 export function translate(lang: SupportedLanguage, key: I18nKey, vars?: Record<string, string | number>): string {

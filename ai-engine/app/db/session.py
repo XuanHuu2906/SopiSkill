@@ -90,6 +90,28 @@ async def ensure_sqlite_tables() -> None:
                 """
             )
         )
+        await conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS learner_concept_vectors (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    course_id TEXT NOT NULL,
+                    course_title TEXT,
+                    skill_id TEXT NOT NULL,
+                    skill_key TEXT NOT NULL,
+                    concept_title TEXT NOT NULL,
+                    concept_summary TEXT NOT NULL DEFAULT '',
+                    bloom_level TEXT NOT NULL DEFAULT 'understand',
+                    proficiency DOUBLE PRECISION NOT NULL DEFAULT 0.4,
+                    stability DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                    embedding_json TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (user_id, skill_id)
+                )
+                """
+            )
+        )
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:

@@ -648,6 +648,10 @@ public class TutorController {
         if (sourceBrief != null) aiPayload.put("sourceBrief", sourceBrief);
         if (!linkedSourceIds.isEmpty()) aiPayload.put("sourceIds", linkedSourceIds);
         if (body.delayMs() != null && body.delayMs() > 0) aiPayload.put("delayMs", Math.min(body.delayMs(), 2000));
+        Map<String, Object> diagnosticCtx = loadSanitizedDiagnosticContext(uid, cid, lid);
+        if (!diagnosticCtx.isEmpty()) {
+            aiPayload.put("diagnosticContext", diagnosticCtx);
+        }
         aiPayload.put("history", history);
         aiPayload.put("ragEnabled", props.ragEnabled());
         aiPayload.put("allowedTools", allowedTools);
@@ -952,6 +956,17 @@ public class TutorController {
                 .param("aid", aid)
                 .update();
 
+        List<Map<String, Object>> weakConcepts = loadWeakConcepts(uid, cid);
+        Map<String, Object> regenPayload = new LinkedHashMap<>();
+        regenPayload.put("topic", topic);
+        regenPayload.put("language", language);
+        regenPayload.put("lessonIds", lessonIds);
+        regenPayload.put("contentVersion", nextVersion);
+        regenPayload.put("reelEnabled", props.reelEnabled());
+        regenPayload.put("units", List.of(Map.of("title", unitTitle, "lessonTitles", lessonTitles)));
+        if (!weakConcepts.isEmpty()) {
+            regenPayload.put("weakConcepts", weakConcepts);
+        }
         aiEngine.enqueueLlmJob(Map.of(
                 "jobId", IdCodec.format("job", jobId),
                 "idempotencyKey", idempKey,
@@ -960,14 +975,7 @@ public class TutorController {
                 "courseId", IdCodec.format("crs", cid),
                 "correlationId", "cor_" + jobId.toString().replace("-", "").substring(0, 16),
                 "attempt", 1,
-                "payload", Map.of(
-                        "topic", topic,
-                        "language", language,
-                        "lessonIds", lessonIds,
-                        "contentVersion", nextVersion,
-                        "reelEnabled", props.reelEnabled(),
-                        "units", List.of(Map.of("title", unitTitle, "lessonTitles", lessonTitles))
-                )
+                "payload", regenPayload
         ));
 
         return getAction(principal, courseId, actionId);
@@ -1251,6 +1259,54 @@ public class TutorController {
         m.put("createdAt", ca == null ? null : ca.toInstant().toString());
         m.put("updatedAt", ua == null ? null : ua.toInstant().toString());
         return m;
+    }
+
+    private Map<String, Object> loadSanitizedDiagnosticContext(UUID userId, UUID courseId, UUID lessonId) {
+        List<Map<String, Object>> openMistakes = lessonId == null
+                ? List.of()
+                : jdbc.sql("""
+                        SELECT block_index, block_type, misconception_code, misconception_note
+                        FROM core.learner_mistakes
+                        WHERE user_id = :uid AND lesson_id = :lid AND status = 'open'
+                        ORDER BY last_seen_at DESC
+                        LIMIT 4
+                        """)
+                        .param("uid", userId).param("lid", lessonId)
+                        .query((rs, rowNum) -> {
+                            Map<String, Object> m = new LinkedHashMap<>();
+                            m.put("blockIndex", rs.getInt("block_index"));
+                            m.put("blockType", rs.getString("block_type"));
+                            m.put("misconceptionCode", rs.getString("misconception_code"));
+                            m.put("misconceptionNote", rs.getString("misconception_note"));
+                            return m;
+                        }).list();
+
+        List<Map<String, Object>> weakConcepts = loadWeakConcepts(userId, courseId);
+        if (openMistakes.isEmpty() && weakConcepts.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> ctx = new LinkedHashMap<>();
+        if (!openMistakes.isEmpty()) ctx.put("openMistakes", openMistakes);
+        if (!weakConcepts.isEmpty()) ctx.put("weakConcepts", weakConcepts);
+        return ctx;
+    }
+
+    private List<Map<String, Object>> loadWeakConcepts(UUID userId, UUID courseId) {
+        return jdbc.sql("""
+                SELECT s.skill_key, s.title, COALESCE(sm.mastery_score, 0.4) AS effective_mastery
+                FROM core.skills s
+                LEFT JOIN core.skill_mastery sm ON sm.skill_id = s.id AND sm.user_id = :uid
+                WHERE s.course_id = :cid AND COALESCE(sm.mastery_score, 0.4) < 0.70
+                ORDER BY COALESCE(sm.mastery_score, 0.4) ASC
+                LIMIT 3
+                """)
+                .param("uid", userId).param("cid", courseId)
+                .query((rs, rowNum) -> Map.<String, Object>of(
+                        "skillKey", rs.getString("skill_key"),
+                        "title", rs.getString("title"),
+                        "effectiveMastery", Math.round(rs.getDouble("effective_mastery") * 1000.0) / 1000.0
+                ))
+                .list();
     }
 
     private void requireTutorEnabled() {

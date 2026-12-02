@@ -21,7 +21,17 @@ from typing import Any
 
 from app.agents.figure_validator import validate_teach_media_and_figure
 from app.agents.providers import LLMProvider
+from app.agents.system_one import (
+    ChoiceAnswer,
+    ChoiceQuestion,
+    NoulAnswer,
+    NoulQuestion,
+    SystemOneProvider,
+    SystemOneQuestion,
+    get_system_one_provider,
+)
 from app.agents.validation import validate_lesson_payload
+from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +163,20 @@ def run_static_qa(lesson: dict[str, Any]) -> QaReport:
                         details=f"MC block {idx} has invalid answerIndex={ans_idx}.",
                     )
                 )
+            elif isinstance(block.get("distractorDiagnostics"), list):
+                for d_item in block.get("distractorDiagnostics") or []:
+                    if not isinstance(d_item, dict):
+                        continue
+                    d_idx = d_item.get("optionIndex")
+                    if d_idx == ans_idx:
+                        flags.append(
+                            _flag(
+                                block_index=idx,
+                                code="ambiguous",
+                                rule="DISTRACTOR_DIAGNOSTIC_ON_ANSWER",
+                                details=f"MC block {idx} distractorDiagnostics points at correct answerIndex={ans_idx}.",
+                            )
+                        )
             total_words += 20
         elif btype == "blank":
             sentence = str(block.get("sentence") or "").casefold()
@@ -337,6 +361,8 @@ async def run_two_tier_validator(
     provider: LLMProvider,
     llm_qa_enabled: bool = False,
     source_excerpts: list[dict[str, Any]] | None = None,
+    system_one: SystemOneProvider | None = None,
+    system_one_qa_enabled: bool | None = None,
 ) -> QaReport:
     report = run_static_qa(lesson)
     if source_excerpts is not None:
@@ -345,6 +371,94 @@ async def run_two_tier_validator(
             logger.warning("tier1_stripped_unverified_citations count=%d", len(stripped))
     if report.blocking_errors:
         return report
+
+    # Phase 11F Cross-Model Tier-2 QA via System-1 Jev (single parallel /v1/systemone call across quiz blocks)
+    cfg = get_settings()
+    s1_enabled = (
+        system_one_qa_enabled
+        if system_one_qa_enabled is not None
+        else (cfg.validator_system_one_enabled or cfg.system_one_provider != "mock")
+    )
+    active_s1 = system_one
+    if active_s1 is None and s1_enabled:
+        try:
+            active_s1 = get_system_one_provider(cfg)
+        except Exception as exc:  # noqa: BLE001 — advisory QA never crashes lesson generation
+            logger.warning("tier2_system_one_qa_unavailable error_type=%s", type(exc).__name__)
+            active_s1 = None
+
+    if active_s1 is not None and (s1_enabled or active_s1.name != "mock"):
+        blocks = lesson.get("blocks") if isinstance(lesson.get("blocks"), list) else []
+        quiz_blocks = [
+            {"blockIndex": idx, **blk}
+            for idx, blk in enumerate(blocks)
+            if isinstance(blk, dict) and blk.get("type") in {"mc", "blank", "order", "match", "speed", "short"}
+        ]
+        if quiz_blocks:
+            questions: dict[str, SystemOneQuestion] = {}
+            for qb in quiz_blocks[:10]:
+                bidx = int(qb["blockIndex"])
+                questions[f"qa_{bidx}_defect"] = NoulQuestion(
+                    instructions=(
+                        f"Does quiz block #{bidx} have a critical defect: wrong_answer, ambiguous, "
+                        "weak_distractors, or unanswerable given the teach blocks and source excerpts?"
+                    ),
+                    criteria={
+                        "true": "Contains a factual wrong answer, ambiguity, weak distractors, or missing premise.",
+                        "false": "Clear, answerable, and accurate relative to the teach blocks.",
+                    },
+                )
+                questions[f"qa_{bidx}_code"] = ChoiceQuestion(
+                    instructions=f"If quiz block #{bidx} has a defect, which category best describes it?",
+                    criteria={
+                        "wrong_answer": "Marked answer contradicts teach blocks or source excerpts",
+                        "ambiguous": "Multiple options or criteria could be valid",
+                        "weak_distractors": "Distractors are trivial or leak the answer",
+                        "unanswerable": "Premise not taught in lesson teach blocks or excerpts",
+                    },
+                )
+            teach_summaries = [
+                {
+                    "blockIndex": idx,
+                    "title": blk.get("title"),
+                    "paragraphs": (blk.get("paragraphs") or [])[:4],
+                }
+                for idx, blk in enumerate(blocks)
+                if isinstance(blk, dict) and blk.get("type") == "teach"
+            ]
+            state_payload = {
+                "lessonTitle": lesson.get("title"),
+                "teach_blocks": teach_summaries[:6],
+                "quiz_blocks": quiz_blocks[:10],
+                "source_excerpts": (source_excerpts or [])[:4],
+            }
+            try:
+                s1_res = await active_s1.query(state=state_payload, questions=questions, timeout_ms=1200)
+                existing_keys = {(f.get("blockIndex"), f.get("code")) for f in report.content_flags}
+                for qb in quiz_blocks[:10]:
+                    bidx = int(qb["blockIndex"])
+                    defect_ans = s1_res.answers.get(f"qa_{bidx}_defect")
+                    prob = defect_ans.probability if isinstance(defect_ans, NoulAnswer) else 0.0
+                    if prob >= 0.70:
+                        code_ans = s1_res.answers.get(f"qa_{bidx}_code")
+                        code = code_ans.choice if isinstance(code_ans, ChoiceAnswer) else "other"
+                        if code not in CONTENT_FLAG_CODES:
+                            code = "other"
+                        if (bidx, code) not in existing_keys:
+                            existing_keys.add((bidx, code))
+                            report.content_flags.append(
+                                _flag(
+                                    block_index=bidx,
+                                    code=code,
+                                    rule="JEV_SYSTEM1_QA_FLAG",
+                                    details=(
+                                        f"System-1 QA flagged block {bidx} as {code} "
+                                        f"(p_defect={prob:.2f})."
+                                    ),
+                                )
+                            )
+            except Exception as exc:  # noqa: BLE001 — advisory QA never blocks valid lesson
+                logger.warning("tier2_system_one_qa_skipped error_type=%s", type(exc).__name__)
 
     # Tier 2 LLM QA pass: native `flag_question` (6 codes) / `approve_lesson` tools on real provider (0 cost in mock mode)
     if (llm_qa_enabled or report.content_flags) and provider.name != "mock":

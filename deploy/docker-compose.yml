@@ -81,6 +81,12 @@ services:
       OCR_ENABLED: ${OCR_ENABLED:-false}
       REEL_ENABLED: ${REEL_ENABLED:-true}
       TTS_PROVIDER: ${TTS_PROVIDER:-mock}
+      SYSTEM_ONE_PROVIDER: ${SYSTEM_ONE_PROVIDER:-mock}
+      SYSTEM_ONE_API_KEY: ${SYSTEM_ONE_API_KEY:-}
+      SYSTEM_ONE_BASE_URL: ${SYSTEM_ONE_BASE_URL:-https://api.typesafe.ai/v1}
+      SYSTEM_ONE_MODEL: ${SYSTEM_ONE_MODEL:-jev-latest}
+      SYSTEM_ONE_TIMEOUT_MS: ${SYSTEM_ONE_TIMEOUT_MS:-800}
+      VALIDATOR_SYSTEM_ONE_ENABLED: ${VALIDATOR_SYSTEM_ONE_ENABLED:-false}
     ports:
       # Internal-only binding on host loopback; never expose publicly in production (ClusterIP in K8s).
       - "127.0.0.1:${AI_API_PORT:-8010}:8000"

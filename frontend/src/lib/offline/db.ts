@@ -53,7 +53,8 @@ export interface OutboxAttemptRecord {
   courseId: string | null;
   lessonTitle: string;
   contentVersion: number;
-  answers: { index: number; answer: unknown }[];
+  answers: { index: number; answer: unknown; durationMs?: number }[];
+  totalDurationMs?: number;
   attempts: number;
   nextRetryAt: number;
   createdAt: number;
@@ -86,6 +87,9 @@ const FORBIDDEN_ANSWER_KEYS = new Set([
   "outcomes",
   "keyPoints",
   "pairs",
+  "distractorDiagnostics",
+  "conceptKey",
+  "cognitiveLevel",
 ]);
 
 /** Defensive client-side strip so IndexedDB NEVER stores any server answer-key field. */

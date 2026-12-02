@@ -59,6 +59,11 @@ async function createAndGenerateCourse(
       );
     }
     const textarea = page.locator("#interview-answer");
+    const customBtn = page.getByRole("button", { name: "Khác (tự nhập)" });
+    await textarea.or(customBtn).first().waitFor({ state: "visible", timeout: 10_000 });
+    if (!(await textarea.isVisible().catch(() => false)) && (await customBtn.isVisible().catch(() => false))) {
+      await customBtn.click();
+    }
     await expect(textarea).toBeVisible();
     await textarea.fill(answers[i]);
     const label = i === 4 ? "Gửi câu trả lời cuối" : "Câu tiếp theo";
@@ -281,7 +286,13 @@ test("Wave 4: proposal edit, glossary VocabSheet, per-block check, and settings/
   ];
   for (let i = 0; i < answers.length; i++) {
     await expect(page.locator(".flow-header-meta")).toHaveText(`Câu ${i + 1}/5`);
-    await page.locator("#interview-answer").fill(answers[i]);
+    const textarea = page.locator("#interview-answer");
+    const customBtn = page.getByRole("button", { name: "Khác (tự nhập)" });
+    await textarea.or(customBtn).first().waitFor({ state: "visible", timeout: 10_000 });
+    if (!(await textarea.isVisible().catch(() => false)) && (await customBtn.isVisible().catch(() => false))) {
+      await customBtn.click();
+    }
+    await textarea.fill(answers[i]);
     const label = i === 4 ? "Gửi câu trả lời cuối" : "Câu tiếp theo";
     await page.getByRole("button", { name: label }).click();
   }
@@ -1116,4 +1127,108 @@ test("Phase 10A: Narrated Reel Engine (11 scenes, 1x/1.25x/1.5x, captions, audio
       { timeout: 10_000 },
     )
     .toBeGreaterThanOrEqual(1);
+});
+
+test("Phase 11 Neuro-Symbolic ITS: 2-try hint, OLM 3-screen UI, active recall & axe-core audit", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const email = `p11-e2e-${Date.now()}@sopi.test`;
+  await registerUser(page, email);
+
+  await page.goto("/new");
+  await page.getByRole("button", { name: "English" }).click();
+  await page.locator("#topic-input").fill("Neuro-Symbolic Mastery");
+  await page.getByRole("button", { name: "Bắt đầu" }).click();
+  await page.waitForURL("**/new/interview?courseId=*");
+
+  for (let i = 0; i < 5; i += 1) {
+    await expect(page.locator(".flow-header-meta")).toHaveText(`Câu ${i + 1}/5`);
+    const textarea = page.locator("#interview-answer");
+    if (await textarea.isVisible().catch(() => false)) {
+      await textarea.fill("Structured hands-on mastery");
+    } else {
+      await page.locator('[role="group"]').last().getByRole("button").first().click();
+    }
+    const label = i === 4 ? "Gửi câu trả lời cuối" : "Câu tiếp theo";
+    await page.getByRole("button", { name: label }).click();
+  }
+
+  await page.waitForURL("**/new/proposal?courseId=*");
+  await expect(page.getByText("Foundations").first()).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("button", { name: "Tạo khóa học" }).click();
+  await page.waitForURL("**/course/*");
+  const courseUrl = page.url();
+  await expect(page.getByText("Foundations")).toBeVisible({ timeout: 20_000 });
+
+  // Open first lesson once ready
+  const firstLessonLink = page.locator('a[href^="/lesson/"]').first();
+  await expect(firstLessonLink).toBeVisible({ timeout: 60_000 });
+  await firstLessonLink.click();
+  await page.waitForURL("**/lesson/*");
+
+  const nextBtn = page.locator(".lesson-bar-primary");
+
+  // Step 0 is Teach -> Advance to Step 1 (Scenario MC)
+  await expect(page.locator(".lesson-counter")).toHaveText("1/6");
+  await nextBtn.click();
+
+  // Failure #1 -> 2-Try Graduated Hint hides solution and shows diagnostic hint + Gỡ rối cùng Sopi
+  await page.getByText("Skipping foundational concepts completely").click();
+  await page.getByRole("button", { name: "Kiểm tra câu này" }).click();
+  await expect(page.getByText("Thử lại lần 1 · Gợi ý chẩn đoán")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("button", { name: "Gỡ rối cùng Sopi" })).toBeVisible();
+  await expect(page.locator(".lesson-feedback-solution")).toHaveCount(0);
+
+  // Choose right option and advance through remaining blocks to complete lesson
+  await page.getByText("Understanding core principles of Neuro-Symbolic Mastery").click();
+  await nextBtn.click();
+
+  // Step 2: blank
+  await page.locator('input[id^="blank-"]').fill("Neuro-Symbolic Mastery");
+  await nextBtn.click();
+
+  // Step 3: order -> accept order & advance
+  await nextBtn.click();
+
+  // Step 4: match -> select an option for every select
+  const selects = page.locator('select[id^="match-"]');
+  const selectCount = await selects.count();
+  for (let i = 0; i < selectCount; i += 1) {
+    const sel = selects.nth(i);
+    const optVal = await sel.locator("option").nth(1).getAttribute("value");
+    if (optVal) await sel.selectOption(optVal);
+  }
+  await nextBtn.click();
+
+  // Step 5: short -> Phase 11F 2-Try KeyPoint Privacy (Try 1 negation trap hides checklist; pass reveals ✓)
+  await page.locator('input[id^="short-"]').fill("Neuro-Symbolic Mastery không đúng");
+  await page.getByRole("button", { name: "Kiểm tra câu này" }).click();
+  await expect(page.getByText(/Đã chạm \d+\/\d+ ý cốt lõi/)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("list", { name: "Phân tích ý cốt lõi" })).toHaveCount(0);
+
+  await page.locator('input[id^="short-"]').fill("Neuro-Symbolic Mastery");
+  await page.getByRole("button", { name: "Kiểm tra câu này" }).click();
+  await expect(page.getByRole("list", { name: "Phân tích ý cốt lõi" })).toBeVisible({ timeout: 10_000 });
+  await nextBtn.click();
+  await page.waitForURL("**/lesson/*/complete", { timeout: 20_000 });
+
+  // Screen 1 OLM: /complete displays updated concept mastery & effective accuracy
+  await expect(page.getByTestId("concept-breakdown")).toBeVisible({ timeout: 10_000 });
+  await expectNoAxeViolations(page);
+
+  // Screen 2 OLM: /course/[courseId] displays dual P/R OLM panel
+  await page.goto(courseUrl);
+  await expect(page.getByTestId("course-olm-list")).toBeVisible({ timeout: 10_000 });
+  await expectNoAxeViolations(page);
+
+  // Screen 3 OLM: /profile displays cross-course Knowledge Map
+  await page.goto("/profile");
+  await expect(page.getByTestId("profile-knowledge-map")).toBeVisible({ timeout: 10_000 });
+  await expectNoAxeViolations(page);
+
+  // Active Recall /review page renders cleanly without axe violations
+  await page.goto("/review");
+  await expect(page.getByRole("heading", { name: "Ôn tập chủ động" })).toBeVisible({ timeout: 10_000 });
+  await expectNoAxeViolations(page);
 });

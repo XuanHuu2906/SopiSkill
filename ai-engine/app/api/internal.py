@@ -14,6 +14,7 @@ from app.agents.providers import ProviderConfigError, get_llm_provider
 from app.agents.reel_compiler import compile_lesson_reel
 from app.agents.short_grader import grade_short_answer
 from app.agents.source_research_agent import SourceResearchMaxTurnsError, research_sources_with_agent
+from app.agents.system_one import SystemOneConfigError, get_system_one_provider
 from app.agents.tts_provider import TtsConfigError, get_tts_provider
 from app.agents.tutor_agent import stream_tutor_turn
 from app.core.sse import SSE_HEADERS
@@ -22,6 +23,9 @@ from app.rag.embedding import EmbeddingConfigError
 from app.rag.repository import RagRepository
 from app.rag.storage import SourceStorageError, get_source_storage
 from app.schemas.internal import (
+    ConceptIndexMatchRequest,
+    ConceptIndexMatchResponse,
+    ConceptTransferMatch,
     GradeShortRequest,
     GradeShortResponse,
     InterviewEvaluateRequest,
@@ -62,6 +66,16 @@ def _get_rag_repo_or_503() -> RagRepository:
         raise HTTPException(
             status_code=503,
             detail={"code": "EMBEDDING_NOT_CONFIGURED", "message": str(exc)},
+        ) from exc
+
+
+def _get_system_one_or_503():
+    try:
+        return get_system_one_provider()
+    except SystemOneConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SYSTEM_ONE_NOT_CONFIGURED", "message": str(exc)},
         ) from exc
 
 
@@ -134,7 +148,8 @@ async def proposal_generate(body: ProposalGenerateRequest) -> ProposalGenerateRe
 @router.post("/lessons/grade-short", response_model=GradeShortResponse)
 async def lessons_grade_short(body: GradeShortRequest) -> GradeShortResponse:
     provider = _get_provider_or_503()
-    return await grade_short_answer(body, provider)
+    system_one = _get_system_one_or_503()
+    return await grade_short_answer(body, provider, system_one=system_one)
 
 
 @router.post("/tutor/stream")
@@ -144,7 +159,8 @@ async def tutor_stream(
 ) -> StreamingResponse:
     provider = _get_provider_or_503()
     rag_repo = _get_rag_repo_or_503()
-    stream = stream_tutor_turn(body, provider=provider, rag_repo=rag_repo, db=db)
+    system_one = _get_system_one_or_503()
+    stream = stream_tutor_turn(body, provider=provider, rag_repo=rag_repo, db=db, system_one=system_one)
     return StreamingResponse(stream, media_type="text/event-stream", headers=SSE_HEADERS)
 
 
@@ -330,3 +346,33 @@ async def delete_course_reel_audio(course_id: str) -> ReelAudioDeleteResponse:
     storage = get_source_storage()
     deleted = await storage.delete_prefix(f"reels-audio/{course_id}/")
     return ReelAudioDeleteResponse(deletedObjects=deleted)
+
+
+@router.post("/concepts/index-and-match", response_model=ConceptIndexMatchResponse)
+async def index_and_match_concepts(
+    body: ConceptIndexMatchRequest,
+    db: AsyncSession = Depends(get_db),
+) -> ConceptIndexMatchResponse:
+    rag_repo = _get_rag_repo_or_503()
+    concepts_payload = [
+        {
+            "skill_id": c.skillId,
+            "skill_key": c.skillKey,
+            "title": c.title,
+            "description": c.description,
+            "bloom_level": c.bloomLevel,
+            "proficiency": c.proficiency,
+            "stability": c.stability,
+        }
+        for c in body.concepts
+    ]
+    raw_matches = await rag_repo.upsert_and_match_concepts(
+        db,
+        user_id=body.userId,
+        course_id=body.courseId,
+        course_title=body.courseTitle,
+        concepts=concepts_payload,
+        min_similarity=body.minSimilarity,
+    )
+    matches = [ConceptTransferMatch(**m) for m in raw_matches]
+    return ConceptIndexMatchResponse(indexedCount=len(concepts_payload), matches=matches)

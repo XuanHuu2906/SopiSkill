@@ -6,6 +6,7 @@ import com.sopiskill.core.common.IdCodec;
 import com.sopiskill.core.common.JsonHelper;
 import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.internal.AiEngineClient;
+import com.sopiskill.core.review.BayesianMasteryService;
 import com.sopiskill.core.security.AuthPrincipal;
 import com.sopiskill.core.security.CsrfValidator;
 import com.sopiskill.core.security.RateLimiterService;
@@ -15,6 +16,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,7 +66,8 @@ public class CourseController {
     public record CreateCourseRequest(
             @NotBlank @Size(min = 1, max = 300) String topic,
             String language,
-            String sourceId
+            String sourceId,
+            List<String> selectedSectionAnchors
     ) {}
 
     public record InterviewAnswerRequest(
@@ -103,6 +106,8 @@ public class CourseController {
         String topic = body.topic().trim();
         TopicGuard.validateOrThrow(topic);
 
+        List<String> selectedAnchors = sanitizeSelectedSectionAnchors(body.selectedSectionAnchors());
+
         Map<String, Object> sourceBrief = null;
         UUID linkedSourceUuid = null;
         if (body.sourceId() != null && !body.sourceId().isBlank()) {
@@ -113,7 +118,10 @@ public class CourseController {
                     .query(String.class)
                     .optional();
             if (briefStrOpt.isPresent() && briefStrOpt.get() != null) {
-                sourceBrief = json.fromJson(briefStrOpt.get(), new TypeReference<>() {});
+                sourceBrief = scopeBriefToSelectedSections(
+                        json.fromJson(briefStrOpt.get(), new TypeReference<>() {}),
+                        selectedAnchors
+                );
             }
         }
 
@@ -129,14 +137,17 @@ public class CourseController {
                 .update();
 
         if (linkedSourceUuid != null) {
+            String anchorsJson = selectedAnchors.isEmpty() ? null : json.toJson(selectedAnchors);
             jdbc.sql("""
-                    INSERT INTO core.course_sources (id, course_id, source_id)
-                    VALUES (:id, :cid, :sid)
-                    ON CONFLICT (course_id, source_id) DO NOTHING
+                    INSERT INTO core.course_sources (id, course_id, source_id, selected_section_anchors)
+                    VALUES (:id, :cid, :sid, CAST(:anchors AS jsonb))
+                    ON CONFLICT (course_id, source_id) DO UPDATE
+                    SET selected_section_anchors = EXCLUDED.selected_section_anchors
                     """)
                     .param("id", UUID.randomUUID())
                     .param("cid", courseId)
                     .param("sid", linkedSourceUuid)
+                    .param("anchors", anchorsJson, java.sql.Types.VARCHAR)
                     .update();
         }
 
@@ -571,6 +582,7 @@ public class CourseController {
                 .param("uid", principal.userId())
                 .query((rs, rowNum) -> Map.of(
                         "topic", rs.getString("topic"),
+                        "title", rs.getString("topic"),
                         "language", rs.getString("language"),
                         "status", rs.getString("status")
                 ))
@@ -582,17 +594,81 @@ public class CourseController {
         Map<String, Object> payload = (Map<String, Object>) latestProposal.get("payload");
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> units = (List<Map<String, Object>>) payload.getOrDefault("units", List.of());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> rawConcepts = (List<Map<String, Object>>) payload.getOrDefault("concepts", List.of());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> rawPrereqs = (List<Map<String, Object>>) payload.getOrDefault("prerequisites", List.of());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> learnerProfileMap = payload.get("learnerProfile") instanceof Map<?, ?> lp
+                ? (Map<String, Object>) lp : Map.of();
+        String learnerLevel = String.valueOf(learnerProfileMap.getOrDefault("currentLevel", "beginner"));
 
         jdbc.sql("UPDATE core.course_proposals SET approved = TRUE WHERE course_id = :cid AND version = :ver")
                 .param("cid", cid)
                 .param("ver", ((Number) latestProposal.get("version")).intValue())
                 .update();
 
-        // Create units & queued lessons idempotently if not created yet
+        // Group prerequisite edges by target skillKey for storage in core.skills.prerequisites_json
+        Map<String, List<Map<String, Object>>> prereqsByTarget = new HashMap<>();
+        for (var e : rawPrereqs) {
+            String fromKey = String.valueOf(e.getOrDefault("fromSkillKey", e.getOrDefault("from", ""))).trim();
+            String toKey = String.valueOf(e.getOrDefault("toSkillKey", e.getOrDefault("to", ""))).trim();
+            if (fromKey.isEmpty() || toKey.isEmpty() || fromKey.equals(toKey)) continue;
+            double minMastery = e.get("minMastery") instanceof Number n ? n.doubleValue() : 0.65;
+            prereqsByTarget.computeIfAbsent(toKey, k -> new ArrayList<>())
+                    .add(Map.of("fromSkillKey", fromKey, "minMastery", minMastery));
+        }
+
+        // Create fine-grained Q-Matrix skills, units, and queued lessons idempotently
         Integer existingUnits = jdbc.sql("SELECT COUNT(*) FROM core.units WHERE course_id = :cid")
                 .param("cid", cid).query(Integer.class).single();
         int totalLessons = 0;
         if (existingUnits == null || existingUnits == 0) {
+            Map<String, UUID> skillIdsByKey = new LinkedHashMap<>();
+            List<Map<String, Object>> transferCandidates = new ArrayList<>();
+            int conceptOrder = 0;
+            for (var c : rawConcepts) {
+                String skey = c.get("skillKey") == null ? "" : String.valueOf(c.get("skillKey")).trim();
+                String sTitle = c.get("title") == null ? skey : String.valueOf(c.get("title")).trim();
+                if (skey.isEmpty() || sTitle.isEmpty() || skillIdsByKey.containsKey(skey)) continue;
+                String sDesc = c.get("description") == null ? sTitle : String.valueOf(c.get("description")).trim();
+                String bloom = c.get("bloomLevel") == null ? "understand" : String.valueOf(c.get("bloomLevel")).trim().toLowerCase();
+                if (!List.of("remember", "understand", "apply", "analyze").contains(bloom)) {
+                    bloom = "understand";
+                }
+                UUID skillId = UUID.randomUUID();
+                jdbc.sql("""
+                        INSERT INTO core.skills (
+                            id, course_id, skill_key, title, bloom_level, outcome, description, order_index, prerequisites_json
+                        ) VALUES (
+                            :sid, :cid, :key, :title, :bloom, :outcome, :descr, :ord, CAST(:prereq AS jsonb)
+                        )
+                        ON CONFLICT (course_id, skill_key) DO NOTHING
+                        """)
+                        .param("sid", skillId)
+                        .param("cid", cid)
+                        .param("key", skey)
+                        .param("title", sTitle)
+                        .param("bloom", bloom)
+                        .param("outcome", sTitle)
+                        .param("descr", sDesc)
+                        .param("ord", conceptOrder++)
+                        .param("prereq", json.toJson(prereqsByTarget.getOrDefault(skey, List.of())))
+                        .update();
+                UUID resolvedSid = jdbc.sql("SELECT id FROM core.skills WHERE course_id = :cid AND skill_key = :key")
+                        .param("cid", cid).param("key", skey).query(UUID.class).single();
+                skillIdsByKey.put(skey, resolvedSid);
+                transferCandidates.add(Map.of(
+                        "skillId", IdCodec.format("skl", resolvedSid),
+                        "skillKey", skey,
+                        "title", sTitle,
+                        "description", sDesc,
+                        "bloomLevel", bloom,
+                        "proficiency", 0.40,
+                        "stability", 1.0
+                ));
+            }
+
             int globalLessonIdx = 0;
             for (int uIdx = 0; uIdx < units.size(); uIdx++) {
                 Map<String, Object> u = units.get(uIdx);
@@ -610,9 +686,11 @@ public class CourseController {
 
                 @SuppressWarnings("unchecked")
                 List<String> lessonTitles = (List<String>) u.getOrDefault("lessonTitles", List.of());
+                @SuppressWarnings("unchecked")
+                List<List<String>> lessonConceptKeys = u.get("lessonConceptKeys") instanceof List<?> lck
+                        ? (List<List<String>>) lck : List.of();
                 for (int lIdx = 0; lIdx < lessonTitles.size(); lIdx++) {
                     UUID lessonId = UUID.randomUUID();
-                    UUID skillId = UUID.randomUUID();
                     String lTitle = lessonTitles.get(lIdx);
                     jdbc.sql("""
                             INSERT INTO core.lessons (id, course_id, unit_id, order_index, title, status, content_version)
@@ -624,28 +702,136 @@ public class CourseController {
                             .param("idx", lIdx)
                             .param("title", lTitle)
                             .update();
-                    jdbc.sql("""
-                            INSERT INTO core.skills (id, course_id, skill_key, title, bloom_level, outcome)
-                            VALUES (:sid, :cid, :key, :title, 'apply', :outcome)
-                            ON CONFLICT (course_id, skill_key) DO NOTHING
-                            """)
-                            .param("sid", skillId)
-                            .param("cid", cid)
-                            .param("key", "skill_" + globalLessonIdx)
-                            .param("title", lTitle)
-                            .param("outcome", lTitle)
-                            .update();
-                    jdbc.sql("""
-                            INSERT INTO core.lesson_skills (lesson_id, skill_id)
-                            SELECT :lid, id FROM core.skills WHERE course_id = :cid AND skill_key = :key
-                            ON CONFLICT DO NOTHING
-                            """)
-                            .param("lid", lessonId)
-                            .param("cid", cid)
-                            .param("key", "skill_" + globalLessonIdx)
-                            .update();
+
+                    List<String> mappedKeys = (lIdx < lessonConceptKeys.size() && lessonConceptKeys.get(lIdx) != null)
+                            ? lessonConceptKeys.get(lIdx)
+                            : List.of();
+                    int linkedCount = 0;
+                    for (String skey : mappedKeys) {
+                        UUID resolvedSid = skillIdsByKey.get(skey);
+                        if (resolvedSid != null) {
+                            jdbc.sql("""
+                                    INSERT INTO core.lesson_skills (lesson_id, skill_id)
+                                    VALUES (:lid, :sid)
+                                    ON CONFLICT DO NOTHING
+                                    """)
+                                    .param("lid", lessonId)
+                                    .param("sid", resolvedSid)
+                                    .update();
+                            linkedCount++;
+                        }
+                    }
+
+                    if (linkedCount == 0) {
+                        // Fallback 1-to-1 skill per lesson when proposal predates Q-Matrix concepts
+                        String fallbackKey = "skill_" + globalLessonIdx;
+                        UUID fallbackSid = UUID.randomUUID();
+                        jdbc.sql("""
+                                INSERT INTO core.skills (id, course_id, skill_key, title, bloom_level, outcome, description, order_index)
+                                VALUES (:sid, :cid, :key, :title, 'apply', :outcome, :descr, :ord)
+                                ON CONFLICT (course_id, skill_key) DO NOTHING
+                                """)
+                                .param("sid", fallbackSid)
+                                .param("cid", cid)
+                                .param("key", fallbackKey)
+                                .param("title", lTitle)
+                                .param("outcome", lTitle)
+                                .param("descr", lTitle)
+                                .param("ord", conceptOrder++)
+                                .update();
+                        UUID resolvedFallbackSid = jdbc.sql("SELECT id FROM core.skills WHERE course_id = :cid AND skill_key = :key")
+                                .param("cid", cid).param("key", fallbackKey).query(UUID.class).single();
+                        skillIdsByKey.put(fallbackKey, resolvedFallbackSid);
+                        transferCandidates.add(Map.of(
+                                "skillId", IdCodec.format("skl", resolvedFallbackSid),
+                                "skillKey", fallbackKey,
+                                "title", lTitle,
+                                "description", lTitle,
+                                "bloomLevel", "apply",
+                                "proficiency", 0.40,
+                                "stability", 1.0
+                        ));
+                        jdbc.sql("""
+                                INSERT INTO core.lesson_skills (lesson_id, skill_id)
+                                VALUES (:lid, :sid)
+                                ON CONFLICT DO NOTHING
+                                """)
+                                .param("lid", lessonId)
+                                .param("sid", resolvedFallbackSid)
+                                .update();
+                    }
                     globalLessonIdx++;
                     totalLessons++;
+                }
+            }
+
+            // Cross-Course Prior Transfer via ai-engine pgvector concept vectors (cosine >= 0.82)
+            if (!transferCandidates.isEmpty()) {
+                var matches = aiEngine.indexAndMatchConcepts(
+                        IdCodec.format("usr", principal.userId()),
+                        IdCodec.format("crs", cid),
+                        String.valueOf(courseRow.get("title")),
+                        transferCandidates,
+                        0.82,
+                        null
+                );
+                for (var match : matches) {
+                    String skey = String.valueOf(match.getOrDefault("skillKey", ""));
+                    UUID targetSkillId = skillIdsByKey.get(skey);
+                    String matchedRaw = String.valueOf(match.getOrDefault("matchedSkillId", ""));
+                    if (targetSkillId == null || matchedRaw.isBlank()) continue;
+                    UUID sourceSkillId;
+                    try {
+                        sourceSkillId = matchedRaw.startsWith("skl_")
+                                ? IdCodec.parse(matchedRaw, "skl")
+                                : UUID.fromString(matchedRaw);
+                    } catch (IllegalArgumentException ex) {
+                        continue;
+                    }
+                    // Verify user owns source skill in core DB
+                    Integer ownsSource = jdbc.sql("""
+                            SELECT COUNT(*) FROM core.skills s
+                            JOIN core.courses c ON c.id = s.course_id
+                            WHERE s.id = :sid AND c.user_id = :uid
+                            """)
+                            .param("sid", sourceSkillId).param("uid", principal.userId()).query(Integer.class).single();
+                    if (ownsSource == null || ownsSource == 0) continue;
+
+                    double sim = match.get("similarity") instanceof Number n ? n.doubleValue() : 0.82;
+                    double srcProf = match.get("transferredProficiency") instanceof Number n ? n.doubleValue() : 0.70;
+                    double srcStab = match.get("transferredStability") instanceof Number n ? n.doubleValue() : 2.0;
+
+                    jdbc.sql("""
+                            UPDATE core.skills
+                            SET transferred_from_skill_id = :srcId, transfer_similarity = :sim
+                            WHERE id = :tid
+                            """)
+                            .param("srcId", sourceSkillId)
+                            .param("sim", sim)
+                            .param("tid", targetSkillId)
+                            .update();
+
+                    BayesianMasteryService.Prior transferPrior = BayesianMasteryService.initialPrior(learnerLevel, sim, srcProf);
+                    double initP = transferPrior.alpha() / (transferPrior.alpha() + transferPrior.beta());
+                    jdbc.sql("""
+                            INSERT INTO core.skill_mastery (
+                                id, user_id, course_id, skill_id, mastery_score, alpha, beta, effective_evidence,
+                                stability, difficulty, olm_state, method, attempts, correct, total, pass_threshold
+                            ) VALUES (
+                                :smid, :uid, :cid, :sid, :m, :alpha, :beta, :ev, :stab, 5.0, 'rusty', 'cross_course_transfer', 0, 0, 0, 0.7
+                            )
+                            ON CONFLICT (user_id, skill_id) DO NOTHING
+                            """)
+                            .param("smid", UUID.randomUUID())
+                            .param("uid", principal.userId())
+                            .param("cid", cid)
+                            .param("sid", targetSkillId)
+                            .param("m", initP)
+                            .param("alpha", transferPrior.alpha())
+                            .param("beta", transferPrior.beta())
+                            .param("ev", 3.0 * sim)
+                            .param("stab", Math.max(1.0, srcStab * sim))
+                            .update();
                 }
             }
         } else {
@@ -697,6 +883,7 @@ public class CourseController {
         jobPayload.put("language", courseRow.get("language"));
         jobPayload.put("learnerProfile", payload.getOrDefault("learnerProfile", Map.of("currentLevel", "beginner")));
         jobPayload.put("units", units);
+        jobPayload.put("concepts", payload.getOrDefault("concepts", List.of()));
         jobPayload.put("lessonIds", orderedLessonIds);
         jobPayload.put("contentVersion", 1);
         jobPayload.put("reelEnabled", props.reelEnabled());
@@ -828,6 +1015,166 @@ public class CourseController {
         return Map.of("courseId", IdCodec.format("crs", cid), "total", items.size(), "items", items);
     }
 
+    /**
+     * Phase 11D On-Demand 3-Minute Remedial Lesson generator targeting unresolved mistakes / weak concepts in a unit.
+     */
+    @PostMapping("/{courseId}/units/{unitId}/remedial")
+    @Transactional
+    public Map<String, Object> generateRemedialLesson(
+            @AuthenticationPrincipal AuthPrincipal principal,
+            @PathVariable String courseId,
+            @PathVariable String unitId,
+            HttpServletRequest request
+    ) {
+        csrf.verify(request);
+        rateLimiter.check(request, "course_remedial", 20, 60);
+
+        UUID cid = IdCodec.parse(courseId, "crs");
+        UUID uid = principal.userId();
+        UUID targetUnitId = IdCodec.parse(unitId, "unit");
+
+        var unitRow = jdbc.sql("""
+                SELECT u.id, u.title AS unit_title, c.topic, c.language
+                FROM core.units u
+                JOIN core.courses c ON c.id = u.course_id
+                WHERE u.id = :unitId AND u.course_id = :cid AND c.user_id = :uid
+                """)
+                .param("unitId", targetUnitId).param("cid", cid).param("uid", uid)
+                .query((rs, rowNum) -> Map.of(
+                        "unitTitle", rs.getString("unit_title"),
+                        "topic", rs.getString("topic"),
+                        "language", rs.getString("language")
+                ))
+                .optional()
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "UNIT_NOT_FOUND", "Không tìm thấy chương học."));
+
+        // Reuse any active remedial lesson already generating for this unit
+        var activeOpt = jdbc.sql("""
+                SELECT id, title, status
+                FROM core.lessons
+                WHERE course_id = :cid AND unit_id = :unitId AND kind = 'remedial' AND status IN ('queued', 'generating')
+                ORDER BY created_at DESC
+                LIMIT 1
+                """)
+                .param("cid", cid).param("unitId", targetUnitId)
+                .query((rs, rowNum) -> Map.<String, Object>of(
+                        "lessonId", IdCodec.format("lsn", rs.getObject("id", UUID.class)),
+                        "jobId", "",
+                        "title", rs.getString("title"),
+                        "status", rs.getString("status"),
+                        "reused", true
+                ))
+                .optional();
+        if (activeOpt.isPresent()) {
+            return activeOpt.get();
+        }
+
+        List<Map<String, Object>> weakConcepts = jdbc.sql("""
+                SELECT DISTINCT s.id, s.skill_key, s.title, COALESCE(sm.mastery_score, 0.4) AS effective_mastery
+                FROM core.skills s
+                LEFT JOIN core.skill_mastery sm ON sm.skill_id = s.id AND sm.user_id = :uid
+                WHERE s.course_id = :cid AND COALESCE(sm.mastery_score, 0.4) < 0.70
+                ORDER BY effective_mastery ASC
+                LIMIT 3
+                """)
+                .param("uid", uid).param("cid", cid)
+                .query((rs, rowNum) -> Map.<String, Object>of(
+                        "id", rs.getObject("id", UUID.class),
+                        "skillKey", rs.getString("skill_key"),
+                        "title", rs.getString("title"),
+                        "effectiveMastery", Math.round(rs.getDouble("effective_mastery") * 1000.0) / 1000.0
+                ))
+                .list();
+
+        String language = unitRow.get("language");
+        String unitTitle = unitRow.get("unitTitle");
+        String focusTitle = !weakConcepts.isEmpty()
+                ? String.valueOf(weakConcepts.get(0).get("title"))
+                : unitTitle;
+        String remedialTitle = "en".equals(language)
+                ? "3-Min Boost: " + focusTitle
+                : "Củng cố 3 phút: " + focusTitle;
+        if (remedialTitle.length() > 180) {
+            remedialTitle = remedialTitle.substring(0, 180);
+        }
+
+        Integer maxOrd = jdbc.sql("SELECT COALESCE(MAX(order_index), 0) FROM core.lessons WHERE unit_id = :unitId")
+                .param("unitId", targetUnitId).query(Integer.class).single();
+        int nextOrd = (maxOrd == null ? 0 : maxOrd) + 1;
+
+        UUID remedialId = UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO core.lessons (
+                    id, course_id, unit_id, order_index, title, status, content_version, estimated_minutes, kind
+                ) VALUES (
+                    :lid, :cid, :unitId, :ord, :title, 'queued', 1, 3, 'remedial'
+                )
+                """)
+                .param("lid", remedialId)
+                .param("cid", cid)
+                .param("unitId", targetUnitId)
+                .param("ord", nextOrd)
+                .param("title", remedialTitle)
+                .update();
+
+        for (var wc : weakConcepts) {
+            jdbc.sql("INSERT INTO core.lesson_skills (lesson_id, skill_id) VALUES (:lid, :sid) ON CONFLICT DO NOTHING")
+                    .param("lid", remedialId)
+                    .param("sid", (UUID) wc.get("id"))
+                    .update();
+        }
+
+        UUID jobId = UUID.randomUUID();
+        String idempKey = "rem_" + cid + "_" + jobId;
+        jdbc.sql("""
+                INSERT INTO core.generation_jobs (
+                    id, course_id, idempotency_key, status, stage, lessons_done, lessons_total, attempts, dispatched
+                ) VALUES (
+                    :jid, :cid, :idem, 'queued', 'remedial', 0, 1, 1, TRUE
+                )
+                """)
+                .param("jid", jobId).param("cid", cid).param("idem", idempKey).update();
+
+        List<Map<String, Object>> cleanWeak = weakConcepts.stream()
+                .map(wc -> Map.<String, Object>of(
+                        "skillKey", wc.get("skillKey"),
+                        "title", wc.get("title"),
+                        "effectiveMastery", wc.get("effectiveMastery")
+                ))
+                .toList();
+
+        Map<String, Object> jobPayload = new LinkedHashMap<>();
+        jobPayload.put("topic", unitRow.get("topic"));
+        jobPayload.put("language", language);
+        jobPayload.put("learnerProfile", Map.of("currentLevel", "remedial", "_remedialMode", true));
+        jobPayload.put("units", List.of(Map.of("title", unitTitle, "lessonTitles", List.of(remedialTitle))));
+        jobPayload.put("lessonIds", List.of(IdCodec.format("lsn", remedialId)));
+        jobPayload.put("contentVersion", 1);
+        jobPayload.put("reelEnabled", false);
+        if (!cleanWeak.isEmpty()) {
+            jobPayload.put("weakConcepts", cleanWeak);
+        }
+
+        aiEngine.enqueueLlmJob(Map.of(
+                "jobId", IdCodec.format("job", jobId),
+                "idempotencyKey", idempKey,
+                "jobType", "generate_remedial",
+                "ownerId", IdCodec.format("usr", uid),
+                "courseId", IdCodec.format("crs", cid),
+                "correlationId", "cor_" + jobId.toString().replace("-", "").substring(0, 16),
+                "attempt", 1,
+                "payload", jobPayload
+        ));
+
+        return Map.of(
+                "lessonId", IdCodec.format("lsn", remedialId),
+                "jobId", IdCodec.format("job", jobId),
+                "title", remedialTitle,
+                "status", "queued",
+                "reused", false
+        );
+    }
+
     private void createInitialProposalIfAbsent(
             UUID courseId,
             String topic,
@@ -929,6 +1276,12 @@ public class CourseController {
                         ? List.of("Explain core concepts of " + topic, "Apply " + topic + " to structured exercises")
                         : List.of("Hiểu rõ khái niệm cốt lõi của " + topic, "Áp dụng " + topic + " vào bài tập thực tế")));
         payload.put("units", units);
+        if (planned != null && planned.get("concepts") instanceof List<?> cList && !cList.isEmpty()) {
+            payload.put("concepts", cList);
+        }
+        if (planned != null && planned.get("prerequisites") instanceof List<?> pList) {
+            payload.put("prerequisites", pList);
+        }
         payload.put("learnerProfile", profile);
 
         jdbc.sql("""
@@ -1029,9 +1382,56 @@ public class CourseController {
         out.put("lastCompletedLessonTitle", lastCompletedTitle);
     }
 
+    private List<String> sanitizeSelectedSectionAnchors(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return List.of();
+        }
+        List<String> cleaned = new ArrayList<>();
+        for (String item : raw) {
+            if (item == null) continue;
+            String trimmed = item.trim();
+            if (trimmed.isEmpty()) continue;
+            if (trimmed.length() > 120) {
+                trimmed = trimmed.substring(0, 120);
+            }
+            if (!cleaned.contains(trimmed)) {
+                cleaned.add(trimmed);
+            }
+            if (cleaned.size() >= 60) break;
+        }
+        return cleaned;
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> scopeBriefToSelectedSections(Map<String, Object> brief, List<String> selectedAnchors) {
+        if (brief == null || selectedAnchors == null || selectedAnchors.isEmpty()) {
+            return brief;
+        }
+        Map<String, Object> scoped = new LinkedHashMap<>(brief);
+        Object rawSections = brief.get("sections");
+        if (rawSections instanceof List<?> secList && !secList.isEmpty()) {
+            java.util.Set<String> allowed = new java.util.LinkedHashSet<>(selectedAnchors);
+            List<Object> filtered = new ArrayList<>();
+            for (Object item : secList) {
+                if (item instanceof Map<?, ?> secMap) {
+                    Object anchorObj = secMap.get("anchor");
+                    String anchor = anchorObj == null ? "" : String.valueOf(anchorObj).trim();
+                    if (!anchor.isEmpty() && allowed.contains(anchor)) {
+                        filtered.add(secMap);
+                    }
+                }
+            }
+            if (!filtered.isEmpty()) {
+                scoped.put("sections", filtered);
+                scoped.put("selectedSectionAnchors", selectedAnchors);
+            }
+        }
+        return scoped;
+    }
+
     private Map<String, Object> loadCourseSourceContext(UUID courseId) {
         List<Map<String, Object>> rows = jdbc.sql("""
-                SELECT s.id, s.language, s.brief::text AS brief_text
+                SELECT s.id, s.language, s.brief::text AS brief_text, cs.selected_section_anchors::text AS anchors_text
                 FROM core.course_sources cs
                 JOIN core.sources s ON s.id = cs.source_id
                 WHERE cs.course_id = :cid
@@ -1044,6 +1444,7 @@ public class CourseController {
                     r.put("id", IdCodec.format("src", rs.getObject("id", UUID.class)));
                     r.put("language", rs.getString("language"));
                     r.put("briefText", rs.getString("brief_text"));
+                    r.put("anchorsText", rs.getString("anchors_text"));
                     return r;
                 })
                 .list();
@@ -1058,7 +1459,14 @@ public class CourseController {
                 sourceLanguages.add(lang);
             }
             if (primaryBrief == null && row.get("briefText") != null) {
-                primaryBrief = json.fromJson(String.valueOf(row.get("briefText")), new TypeReference<Map<String, Object>>() {});
+                Map<String, Object> parsed = json.fromJson(String.valueOf(row.get("briefText")), new TypeReference<Map<String, Object>>() {});
+                List<String> anchors = List.of();
+                if (row.get("anchorsText") != null) {
+                    anchors = sanitizeSelectedSectionAnchors(
+                            json.fromJson(String.valueOf(row.get("anchorsText")), new TypeReference<List<String>>() {})
+                    );
+                }
+                primaryBrief = scopeBriefToSelectedSections(parsed, anchors);
             }
         }
         Map<String, Object> ctx = new LinkedHashMap<>();
@@ -1084,17 +1492,33 @@ public class CourseController {
                     ? String.valueOf(uMap.get("blurb"))
                     : (uMap.get("objective") != null ? String.valueOf(uMap.get("objective")) : uTitle);
             List<String> lessonTitles = new ArrayList<>();
-            if (uMap.get("lessonTitles") instanceof List<?> ltList) {
-                for (Object lt : ltList) {
-                    if (lt != null && !String.valueOf(lt).isBlank()) lessonTitles.add(String.valueOf(lt).trim());
-                }
-            } else if (uMap.get("lessons") instanceof List<?> lList) {
+            List<List<String>> lessonConceptKeys = new ArrayList<>();
+            if (uMap.get("lessons") instanceof List<?> lList && !lList.isEmpty()) {
                 for (Object lo : lList) {
                     if (lo instanceof Map<?, ?> lm && lm.get("title") != null) {
                         String t = String.valueOf(lm.get("title")).trim();
-                        if (!t.isEmpty()) lessonTitles.add(t);
+                        if (!t.isEmpty()) {
+                            lessonTitles.add(t);
+                            List<String> ckeys = new ArrayList<>();
+                            if (lm.get("conceptKeys") instanceof List<?> rawCk) {
+                                for (Object cko : rawCk) {
+                                    if (cko != null && !String.valueOf(cko).isBlank()) {
+                                        ckeys.add(String.valueOf(cko).trim());
+                                    }
+                                }
+                            }
+                            lessonConceptKeys.add(ckeys);
+                        }
                     } else if (lo != null && !String.valueOf(lo).isBlank()) {
                         lessonTitles.add(String.valueOf(lo).trim());
+                        lessonConceptKeys.add(List.of());
+                    }
+                }
+            } else if (uMap.get("lessonTitles") instanceof List<?> ltList) {
+                for (Object lt : ltList) {
+                    if (lt != null && !String.valueOf(lt).isBlank()) {
+                        lessonTitles.add(String.valueOf(lt).trim());
+                        lessonConceptKeys.add(List.of());
                     }
                 }
             }
@@ -1103,6 +1527,9 @@ public class CourseController {
                 u.put("title", uTitle);
                 u.put("blurb", blurb);
                 u.put("lessonTitles", lessonTitles);
+                if (lessonConceptKeys.stream().anyMatch(l -> !l.isEmpty())) {
+                    u.put("lessonConceptKeys", lessonConceptKeys);
+                }
                 out.add(u);
             }
         }
