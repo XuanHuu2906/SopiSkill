@@ -378,6 +378,26 @@ paths:
         "401":
           $ref: "#/components/responses/InternalUnauthorized"
 
+  /internal/memory/consolidate:
+    post:
+      summary: Consolidate L1 traces (recent Tutor turns + open mistakes) into up to 2 L2 notes and 1 L3 profile synthesis
+      tags: [memory]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemoryConsolidateRequest"
+      responses:
+        "200":
+          description: Extracted L2 memory candidates and L3 profile summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemoryConsolidateResponse"
+        "401":
+          $ref: "#/components/responses/InternalUnauthorized"
+
   /internal/rag/courses/{courseId}:
     delete:
       summary: Cascade delete course-scoped rag links/chunks when a course is deleted
@@ -811,6 +831,9 @@ components:
         diagnosticContext:
           type: ["object", "null"]
           description: Sanitized open mistakes and top weak concepts without answer keys.
+        learnerMemory:
+          type: ["object", "null"]
+          description: Sanitized active learner memory slice (<=8 notes, untrusted preference data).
         history:
           type: array
           items:
@@ -1079,3 +1102,36 @@ components:
           type: array
           items:
             type: object
+
+    MemoryConsolidateRequest:
+      type: object
+      required: [userId]
+      properties:
+        userId: { type: string }
+        courseId: { type: [string, "null"] }
+        language: { type: string, enum: [vi, en], default: vi }
+        recentTurns:
+          type: array
+          items: { type: object }
+        recentMistakes:
+          type: array
+          items: { type: object }
+        existingNotes:
+          type: array
+          items: { type: object }
+
+    MemoryConsolidateResponse:
+      type: object
+      required: [newNotes, l3Summary]
+      properties:
+        newNotes:
+          type: array
+          items:
+            type: object
+            properties:
+              layer: { type: string, enum: [l2_preference, l2_misconception, l2_fact] }
+              content: { type: string }
+              confidence: { type: number }
+              dedupeKey: { type: string }
+              courseScoped: { type: boolean }
+        l3Summary: { type: string }

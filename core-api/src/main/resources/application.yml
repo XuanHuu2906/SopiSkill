@@ -91,3 +91,5 @@ sopiskill:
   vapid-public-key: ${VAPID_PUBLIC_KEY:}
   billing-commercial-strict-sources: ${BILLING_COMMERCIAL_STRICT_SOURCES:false}
   reel-enabled: ${REEL_ENABLED:true}
+  learner-memory-enabled: ${LEARNER_MEMORY_ENABLED:true}
+  tutor-visuals-enabled: ${TUTOR_VISUALS_ENABLED:true}

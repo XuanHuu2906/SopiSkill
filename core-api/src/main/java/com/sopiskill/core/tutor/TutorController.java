@@ -7,6 +7,7 @@ import com.sopiskill.core.common.JsonHelper;
 import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.internal.AiEngineClient;
 import com.sopiskill.core.lesson.PublicBlockProjector;
+import com.sopiskill.core.memory.LearnerMemoryService;
 import com.sopiskill.core.security.AuthPrincipal;
 import com.sopiskill.core.security.CsrfValidator;
 import com.sopiskill.core.security.RateLimiterService;
@@ -80,6 +81,7 @@ public class TutorController {
     private final PublicBlockProjector projector;
     private final AiEngineClient aiEngine;
     private final TutorRedisStreamService redisStream;
+    private final LearnerMemoryService learnerMemory;
     private final ConcurrentHashMap<UUID, AtomicBoolean> activeCancelFlags = new ConcurrentHashMap<>();
 
     public TutorController(
@@ -90,7 +92,8 @@ public class TutorController {
             RateLimiterService rateLimiter,
             PublicBlockProjector projector,
             AiEngineClient aiEngine,
-            TutorRedisStreamService redisStream
+            TutorRedisStreamService redisStream,
+            LearnerMemoryService learnerMemory
     ) {
         this.jdbc = jdbc;
         this.json = json;
@@ -100,6 +103,7 @@ public class TutorController {
         this.projector = projector;
         this.aiEngine = aiEngine;
         this.redisStream = redisStream;
+        this.learnerMemory = learnerMemory;
     }
 
     public record ContextRef(@NotBlank String lessonId, @NotNull Integer blockIndex) {}
@@ -363,7 +367,7 @@ public class TutorController {
 
         List<Map<String, Object>> messages = jdbc.sql("""
                 SELECT id, role, status, content, entry_point, context_label, context_ref,
-                       error_code, finish_reason, citations_json, created_at
+                       error_code, finish_reason, citations_json, visuals_json, capabilities_json, created_at
                 FROM core.tutor_messages
                 WHERE thread_id = :tid
                 ORDER BY created_at ASC
@@ -382,6 +386,14 @@ public class TutorController {
                     m.put("errorCode", rs.getString("error_code"));
                     m.put("finishReason", rs.getString("finish_reason"));
                     m.put("citations", json.fromJson(rs.getString("citations_json"), new TypeReference<List<Map<String, Object>>>() {}));
+                    String visRaw = rs.getString("visuals_json");
+                    m.put("visuals", visRaw == null || visRaw.isBlank()
+                            ? List.of()
+                            : json.fromJson(visRaw, new TypeReference<List<Map<String, Object>>>() {}));
+                    String capsRaw = rs.getString("capabilities_json");
+                    m.put("capabilities", capsRaw == null || capsRaw.isBlank()
+                            ? List.of()
+                            : json.fromJson(capsRaw, new TypeReference<List<String>>() {}));
                     var ca = rs.getTimestamp("created_at");
                     m.put("createdAt", ca == null ? null : ca.toInstant().toString());
                     return m;
@@ -632,7 +644,9 @@ public class TutorController {
 
         List<String> allowedTools = "proposal".equals(entryPoint)
                 ? List.of("revise_proposal", "read_source")
-                : List.of("read_lesson", "explain_deeper", "read_source", "flag_question", "regenerate_unit");
+                : (props.tutorVisualsEnabled()
+                        ? List.of("read_lesson", "explain_deeper", "read_source", "render_visual", "flag_question", "regenerate_unit")
+                        : List.of("read_lesson", "explain_deeper", "read_source", "flag_question", "regenerate_unit"));
 
         Map<String, Object> aiPayload = new LinkedHashMap<>();
         aiPayload.put("ownerId", IdCodec.format("usr", uid));
@@ -651,6 +665,11 @@ public class TutorController {
         Map<String, Object> diagnosticCtx = loadSanitizedDiagnosticContext(uid, cid, lid);
         if (!diagnosticCtx.isEmpty()) {
             aiPayload.put("diagnosticContext", diagnosticCtx);
+        }
+        Map<String, Object> memorySlice = learnerMemory.loadPromptMemorySlice(uid, cid);
+        if (!((List<?>) memorySlice.getOrDefault("notes", List.of())).isEmpty()
+                || !String.valueOf(memorySlice.getOrDefault("summary", "")).isBlank()) {
+            aiPayload.put("learnerMemory", memorySlice);
         }
         aiPayload.put("history", history);
         aiPayload.put("ragEnabled", props.ragEnabled());
@@ -967,6 +986,11 @@ public class TutorController {
         if (!weakConcepts.isEmpty()) {
             regenPayload.put("weakConcepts", weakConcepts);
         }
+        Map<String, Object> memorySlice = learnerMemory.loadPromptMemorySlice(uid, cid);
+        if (!((List<?>) memorySlice.getOrDefault("notes", List.of())).isEmpty()
+                || !String.valueOf(memorySlice.getOrDefault("summary", "")).isBlank()) {
+            regenPayload.put("learnerMemory", memorySlice);
+        }
         aiEngine.enqueueLlmJob(Map.of(
                 "jobId", IdCodec.format("job", jobId),
                 "idempotencyKey", idempKey,
@@ -1024,6 +1048,8 @@ public class TutorController {
         String finalStatus = "completed";
         String errorCode = null;
         String citationsJson = "[]";
+        List<Object> visualsList = new ArrayList<>();
+        List<String> capabilitiesList = new ArrayList<>();
         AtomicReference<InputStream> upstreamBodyRef = new AtomicReference<>();
 
         Runnable unsubscribeCancel = redisStream.subscribeCancel(formattedMsgId, () -> {
@@ -1074,6 +1100,14 @@ public class TutorController {
                             fullText.append(parsed.get("text"));
                         } else if ("citations".equals(currentEvent) && parsed.get("citations") != null) {
                             citationsJson = json.toJson(parsed.get("citations"));
+                        } else if ("visual".equals(currentEvent) && parsed.get("figure") != null) {
+                            if (visualsList.size() < 1) {
+                                visualsList.add(parsed.get("figure"));
+                            }
+                        } else if ("tool".equals(currentEvent) && parsed.get("capability") instanceof String cap && !cap.isBlank()) {
+                            if (!capabilitiesList.contains(cap)) {
+                                capabilitiesList.add(cap);
+                            }
                         } else if ("error".equals(currentEvent)) {
                             finalStatus = "failed";
                             errorCode = String.valueOf(parsed.getOrDefault("code", "TUTOR_PROVIDER_ERROR"));
@@ -1113,18 +1147,74 @@ public class TutorController {
             jdbc.sql("""
                     UPDATE core.tutor_messages
                     SET status = :status, content = :content, error_code = :err,
-                        citations_json = CAST(:cites AS jsonb)
+                        citations_json = CAST(:cites AS jsonb),
+                        visuals_json = CAST(:visuals AS jsonb),
+                        capabilities_json = CAST(:caps AS jsonb)
                     WHERE id = :mid
                     """)
                     .param("status", finalStatus)
                     .param("content", fullText.toString())
                     .param("err", errorCode)
                     .param("cites", citationsJson)
+                    .param("visuals", json.toJson(visualsList))
+                    .param("caps", json.toJson(capabilitiesList))
                     .param("mid", assistantMsgId)
                     .update();
             jdbc.sql("UPDATE core.tutor_threads SET updated_at = now() WHERE id = :tid")
                     .param("tid", threadUuid)
                     .update();
+
+            if ("completed".equals(finalStatus) && props.learnerMemoryEnabled()) {
+                String userMsgText = String.valueOf(aiPayload.getOrDefault("userMessage", ""));
+                String assistantReplyText = fullText.toString();
+                if (shouldTriggerMemoryConsolidation(threadUuid, userMsgText)) {
+                    Thread.startVirtualThread(() -> {
+                        try {
+                            List<Map<String, Object>> recentTurns = new ArrayList<>();
+                            Object rawHist = aiPayload.get("history");
+                            if (rawHist instanceof List<?> histList) {
+                                int start = Math.max(0, histList.size() - 10);
+                                for (int i = start; i < histList.size(); i++) {
+                                    if (histList.get(i) instanceof Map<?, ?> m) {
+                                        recentTurns.add(Map.of(
+                                                "role", String.valueOf(m.get("role")),
+                                                "content", String.valueOf(m.get("content"))
+                                        ));
+                                    }
+                                }
+                            }
+                            recentTurns.add(Map.of("role", "user", "content", userMsgText));
+                            recentTurns.add(Map.of("role", "assistant", "content", assistantReplyText));
+                            learnerMemory.consolidateForUser(userId, courseId, recentTurns, "mem-" + assistantMsgId);
+                        } catch (Exception ignored) {
+                            // Never impact learner chat flow if background consolidation fails
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    private boolean shouldTriggerMemoryConsolidation(UUID threadUuid, String userMessage) {
+        String low = userMessage == null ? "" : userMessage.toLowerCase(java.util.Locale.ROOT);
+        boolean hasSignal = low.contains("thích") || low.contains("ưu tiên") || low.contains("ngắn gọn")
+                || low.contains("từng bước") || low.contains("trực giác") || low.contains("python")
+                || low.contains("hay nhầm") || low.contains("prefer") || low.contains("concise")
+                || low.contains("step by step") || low.contains("intuition") || low.contains("confuse");
+        if (hasSignal) {
+            return true;
+        }
+        try {
+            Integer userTurns = jdbc.sql("""
+                    SELECT COUNT(*) FROM core.tutor_messages
+                    WHERE thread_id = :tid AND role = 'user'
+                    """)
+                    .param("tid", threadUuid)
+                    .query(Integer.class)
+                    .single();
+            return userTurns != null && userTurns > 0 && (userTurns % 3 == 0);
+        } catch (Exception ignored) {
+            return false;
         }
     }
 

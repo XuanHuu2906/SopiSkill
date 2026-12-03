@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import re
 
+from app.agents.memory_consolidator import consolidate_learner_memory
 from app.agents.pedagogy import extract_learner_profile
 from app.agents.planner_agent import PlannerMaxTurnsError, generate_proposal_with_tools
 from app.agents.providers import ProviderConfigError, get_llm_provider
@@ -32,6 +33,9 @@ from app.schemas.internal import (
     InterviewEvaluateResponse,
     InterviewQuestionsRequest,
     InterviewQuestionsResponse,
+    MemoryCandidateOut,
+    MemoryConsolidateRequest,
+    MemoryConsolidateResponse,
     ProposalGenerateRequest,
     ProposalGenerateResponse,
     RagDeleteResponse,
@@ -376,3 +380,19 @@ async def index_and_match_concepts(
     )
     matches = [ConceptTransferMatch(**m) for m in raw_matches]
     return ConceptIndexMatchResponse(indexedCount=len(concepts_payload), matches=matches)
+
+
+@router.post("/memory/consolidate", response_model=MemoryConsolidateResponse)
+async def memory_consolidate(body: MemoryConsolidateRequest) -> MemoryConsolidateResponse:
+    provider = _get_provider_or_503()
+    res = await consolidate_learner_memory(
+        recent_turns=body.recentTurns,
+        recent_mistakes=body.recentMistakes,
+        existing_notes=body.existingNotes,
+        language=body.language,
+        provider=provider,
+    )
+    return MemoryConsolidateResponse(
+        newNotes=[MemoryCandidateOut(**item) for item in (res.get("newNotes") or [])[:2]],
+        l3Summary=str(res.get("l3Summary") or ""),
+    )

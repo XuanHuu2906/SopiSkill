@@ -7,6 +7,7 @@ import com.sopiskill.core.common.JsonHelper;
 import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.gamification.GamificationService;
 import com.sopiskill.core.internal.AiEngineClient;
+import com.sopiskill.core.memory.LearnerMemoryService;
 import com.sopiskill.core.review.BayesianMasteryService;
 import com.sopiskill.core.review.Fsrs6Scheduler;
 import com.sopiskill.core.security.AuthPrincipal;
@@ -62,6 +63,7 @@ public class LessonController {
     private final BayesianMasteryService masteryService;
     private final Fsrs6Scheduler fsrs;
     private final TransactionTemplate txTemplate;
+    private final LearnerMemoryService learnerMemory;
 
     public LessonController(
             JdbcClient jdbc,
@@ -74,7 +76,8 @@ public class LessonController {
             SopiProperties props,
             BayesianMasteryService masteryService,
             Fsrs6Scheduler fsrs,
-            TransactionTemplate txTemplate
+            TransactionTemplate txTemplate,
+            LearnerMemoryService learnerMemory
     ) {
         this.jdbc = jdbc;
         this.json = json;
@@ -87,6 +90,7 @@ public class LessonController {
         this.masteryService = masteryService;
         this.fsrs = fsrs;
         this.txTemplate = txTemplate;
+        this.learnerMemory = learnerMemory;
     }
 
     public record AnswerItem(@NotNull Integer index, Object answer, Integer durationMs) {}
@@ -1406,7 +1410,7 @@ public class LessonController {
             Object wrongAnswer
     ) {
         String safeCode = misconceptionCode == null ? null : (misconceptionCode.length() > 64 ? misconceptionCode.substring(0, 64) : misconceptionCode);
-        jdbc.sql("""
+        Integer errorCount = jdbc.sql("""
                 INSERT INTO core.learner_mistakes (
                     id, user_id, course_id, lesson_id, skill_id, block_index, content_version,
                     block_type, misconception_code, misconception_note, wrong_answer_json,
@@ -1426,6 +1430,7 @@ public class LessonController {
                     status = 'open',
                     resolved_at = NULL,
                     last_seen_at = now()
+                RETURNING error_count
                 """)
                 .param("id", UUID.randomUUID())
                 .param("uid", userId)
@@ -1438,7 +1443,11 @@ public class LessonController {
                 .param("mcode", safeCode)
                 .param("mnote", misconceptionNote)
                 .param("wans", json.toJson(wrongAnswer))
-                .update();
+                .query(Integer.class)
+                .single();
+        if (errorCount != null && errorCount >= 2) {
+            learnerMemory.upsertDeterministicMistakeMemory(userId, courseId, safeCode, misconceptionNote, errorCount);
+        }
     }
 
     private record OpenGradeEvaluation(

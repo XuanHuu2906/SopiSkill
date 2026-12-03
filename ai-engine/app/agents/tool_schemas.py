@@ -516,6 +516,40 @@ TUTOR_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "render_visual": {
+        "type": "function",
+        "function": {
+            "name": "render_visual",
+            "description": (
+                "Render at most 1 safe, interactive visual inside the Sopi chat bubble using SopiSkill's "
+                "zero-eval FigureRenderer (`plot`, `diagram`, `table`, `formula`, `code`, or `visual`). "
+                "NEVER reveal a locked quiz answer key in the visual; use an analogous example instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["plot", "diagram", "table", "formula", "code", "visual"],
+                        "description": "Figure kind to render.",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Concise caption/title for the visual.",
+                    },
+                    "figure": {
+                        "type": "object",
+                        "description": (
+                            "Structured figure object matching SopiSkill FigureRenderer schema "
+                            "(e.g. for plot: functions/xRange/yRange/params; for diagram: layout/nodes/edges; "
+                            "for table: headers/rows; for formula: latex; for code: language/code)."
+                        ),
+                    },
+                },
+                "required": ["kind", "title"],
+            },
+        },
+    },
     "flag_question": {
         "type": "function",
         "function": {

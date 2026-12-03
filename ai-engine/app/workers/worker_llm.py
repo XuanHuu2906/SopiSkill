@@ -210,12 +210,15 @@ async def handle_llm_job(
                 )
 
             weak_concepts = payload.get("weakConcepts") if isinstance(payload.get("weakConcepts"), list) else []
+            learner_memory = payload.get("learnerMemory") if isinstance(payload.get("learnerMemory"), dict) else None
             for unit in unit_specs:
                 u_title = str(unit.get("title") or "Unit")
                 for l_title in unit.get("lessonTitles") or []:
                     lesson_profile = {**learner_profile, "_lessonOrder": lesson_order}
                     if weak_concepts:
                         lesson_profile["_weakConcepts"] = weak_concepts[:5]
+                    if learner_memory:
+                        lesson_profile["_learnerMemory"] = learner_memory
                     if job_type == "generate_remedial":
                         lesson_profile["_remedialMode"] = True
                     gen_res = await generate_lesson_with_qa_loop(

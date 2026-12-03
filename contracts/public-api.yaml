@@ -1613,6 +1613,78 @@ paths:
       security:
       - AccessCookieAuth: []
       - BearerAuth: []
+  /v1/me/memory:
+    get:
+      summary: List Inspectable Multi-Layer Learner Memory (L2/L3)
+      operationId: list_learner_memory_v1_me_memory_get
+      responses:
+        '200':
+          description: L3 summary, L2 memory notes list, activeCount, totalCount, maxNotes (50)
+      security:
+      - AccessCookieAuth: []
+      - BearerAuth: []
+    post:
+      summary: Create Manual Learner Memory Note (origin=user_manual, user_locked=true)
+      operationId: create_learner_memory_v1_me_memory_post
+      responses:
+        '201':
+          description: Created memory note (`mem_*`)
+        '409':
+          description: Quota exceeded (max 50 notes/user)
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
+  /v1/me/memory/{memoryId}:
+    patch:
+      summary: Update Content or Toggle Enabled State of Learner Memory Note (sets user_locked=true)
+      operationId: update_learner_memory_v1_me_memory__memory_id__patch
+      parameters:
+      - name: memoryId
+        in: path
+        required: true
+        schema: { type: string }
+      responses:
+        '200':
+          description: Updated memory note
+        '404':
+          description: Not found or cross-user
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
+    delete:
+      summary: Delete Learner Memory Note
+      operationId: delete_learner_memory_v1_me_memory__memory_id__delete
+      parameters:
+      - name: memoryId
+        in: path
+        required: true
+        schema: { type: string }
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          description: Not found or cross-user
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
+  /v1/me/memory/consolidate:
+    post:
+      summary: Trigger On-Demand L3 Learner Profile Synthesis
+      operationId: consolidate_learner_memory_v1_me_memory_consolidate_post
+      responses:
+        '200':
+          description: Refreshed memory list with consolidation summary
+      security:
+      - AccessCookieAuth: []
+        CsrfHeaderAuth: []
+      - BearerAuth: []
+        CsrfHeaderAuth: []
   /v1/courses/{course_id}/units/{unit_id}/remedial:
     post:
       summary: Generate On-Demand 3-Minute Remedial Lesson for Weak Concepts

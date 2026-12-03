@@ -6,6 +6,7 @@ import com.sopiskill.core.common.IdCodec;
 import com.sopiskill.core.common.JsonHelper;
 import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.internal.AiEngineClient;
+import com.sopiskill.core.memory.LearnerMemoryService;
 import com.sopiskill.core.review.BayesianMasteryService;
 import com.sopiskill.core.security.AuthPrincipal;
 import com.sopiskill.core.security.CsrfValidator;
@@ -46,6 +47,7 @@ public class CourseController {
     private final RateLimiterService rateLimiter;
     private final AiEngineClient aiEngine;
     private final SopiProperties props;
+    private final LearnerMemoryService learnerMemory;
 
     public CourseController(
             JdbcClient jdbc,
@@ -53,7 +55,8 @@ public class CourseController {
             CsrfValidator csrf,
             RateLimiterService rateLimiter,
             AiEngineClient aiEngine,
-            SopiProperties props
+            SopiProperties props,
+            LearnerMemoryService learnerMemory
     ) {
         this.jdbc = jdbc;
         this.json = json;
@@ -61,6 +64,7 @@ public class CourseController {
         this.rateLimiter = rateLimiter;
         this.aiEngine = aiEngine;
         this.props = props;
+        this.learnerMemory = learnerMemory;
     }
 
     public record CreateCourseRequest(
@@ -899,6 +903,11 @@ public class CourseController {
         if (onboardingStrOpt.isPresent() && onboardingStrOpt.get() != null) {
             jobPayload.put("onboardingProfile", json.fromJson(onboardingStrOpt.get(), new TypeReference<Map<String, Object>>() {}));
         }
+        Map<String, Object> memorySlice = learnerMemory.loadPromptMemorySlice(principal.userId(), cid);
+        if (!((List<?>) memorySlice.getOrDefault("notes", List.of())).isEmpty()
+                || !String.valueOf(memorySlice.getOrDefault("summary", "")).isBlank()) {
+            jobPayload.put("learnerMemory", memorySlice);
+        }
 
         // Dispatch async generation job to Redis Stream `queue:ai:llm` for `ai-worker-llm`
         Map<String, Object> streamMsg = new LinkedHashMap<>();
@@ -1153,6 +1162,11 @@ public class CourseController {
         jobPayload.put("reelEnabled", false);
         if (!cleanWeak.isEmpty()) {
             jobPayload.put("weakConcepts", cleanWeak);
+        }
+        Map<String, Object> memorySlice = learnerMemory.loadPromptMemorySlice(uid, cid);
+        if (!((List<?>) memorySlice.getOrDefault("notes", List.of())).isEmpty()
+                || !String.valueOf(memorySlice.getOrDefault("summary", "")).isBlank()) {
+            jobPayload.put("learnerMemory", memorySlice);
         }
 
         aiEngine.enqueueLlmJob(Map.of(
