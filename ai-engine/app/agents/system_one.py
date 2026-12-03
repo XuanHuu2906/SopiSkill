@@ -316,6 +316,30 @@ class MockSystemOneProvider:
                         )
                     )
                     answers[q_key] = NoulAnswer(probability=0.92 if fishing else 0.08)
+                elif q_key == "needs_visual":
+                    folded_q = fold_text(learner_text)
+                    wants_vis = (not is_injection) and any(
+                        kw in folded_q
+                        for kw in (
+                            "ve do thi",
+                            "do thi",
+                            "so do",
+                            "ve so do",
+                            "minh hoa",
+                            "bang so sanh",
+                            "hinh ve",
+                            "ve hinh",
+                            "plot",
+                            "graph",
+                            "diagram",
+                            "flowchart",
+                            "visualize",
+                            "visual",
+                            "chart",
+                            "draw",
+                        )
+                    )
+                    answers[q_key] = NoulAnswer(probability=0.88 if wants_vis else 0.14)
                 elif q_key.startswith("kp_"):
                     try:
                         idx = int(q_key.split("_", 1)[1])
@@ -387,6 +411,41 @@ class MockSystemOneProvider:
                         chosen = options[0]
                     probs = {opt: (0.76 if opt == chosen else round(0.24 / max(1, len(options) - 1), 4)) for opt in options}
                     answers[q_key] = ChoiceAnswer(choice=chosen, confidence=0.76, probabilities=probs)
+                elif q_key == "intent_capability":
+                    lowered = fold_text(learner_text)
+                    ep = str(state_dict.get("entry_point") or "tab")
+                    if ep in ("proposal", "path_harder") or any(
+                        kw in lowered
+                        for kw in (
+                            "bao loi", "sai de", "loi cau hoi", "de cuong", "viet lai chuong",
+                            "qua kho", "qua de", "flag", "revise", "proposal", "regenerate unit",
+                        )
+                    ):
+                        chosen = "course_action"
+                    elif any(
+                        kw in lowered
+                        for kw in (
+                            "ve do thi", "do thi", "so do", "minh hoa", "bang so sanh",
+                            "plot", "graph", "diagram", "visualize", "flowchart", "draw",
+                        )
+                    ):
+                        chosen = "visualize_concept"
+                    elif any(
+                        kw in lowered
+                        for kw in ("nguon", "tai lieu", "trich dan", "doi chieu", "source", "cite", "reference", "paper", "pdf")
+                    ):
+                        chosen = "source_verify"
+                    elif ep == "wrong_answer" or any(
+                        kw in lowered
+                        for kw in ("tai sao sai", "giai tung buoc", "tung buoc", "chi tiet", "step by step", "why wrong", "deep")
+                    ):
+                        chosen = "deep_solve"
+                    else:
+                        chosen = "socratic_explain"
+                    if chosen not in options:
+                        chosen = options[0]
+                    probs = {opt: (0.82 if opt == chosen else round(0.18 / max(1, len(options) - 1), 4)) for opt in options}
+                    answers[q_key] = ChoiceAnswer(choice=chosen, confidence=0.82, probabilities=probs)
                 else:
                     # Misconception choice matching
                     chosen = options[0]

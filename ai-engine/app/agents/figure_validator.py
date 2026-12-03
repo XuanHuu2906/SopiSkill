@@ -620,3 +620,10 @@ def validate_teach_media_and_figure(block: dict[str, Any], block_index: int) -> 
             )
 
     return errors
+
+
+def validate_figure(figure: dict[str, Any]) -> list[str]:
+    """Validate a standalone LessonFigure / Tutor visual object with zero-eval AST & graph checks."""
+    if not isinstance(figure, dict):
+        return ["figure must be a JSON object."]
+    return validate_teach_media_and_figure({"type": "teach", "figure": figure}, 0)

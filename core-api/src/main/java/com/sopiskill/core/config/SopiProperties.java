@@ -45,7 +45,9 @@ public record SopiProperties(
         String appleClientId,
         String vapidPublicKey,
         boolean billingCommercialStrictSources,
-        boolean reelEnabled
+        boolean reelEnabled,
+        boolean learnerMemoryEnabled,
+        boolean tutorVisualsEnabled
 ) {
     public List<String> corsOriginList() {
         if (corsOrigins == null || corsOrigins.isBlank()) {

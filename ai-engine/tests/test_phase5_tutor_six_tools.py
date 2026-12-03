@@ -27,14 +27,14 @@ def _parse_frames(raw_frames: list[str]) -> list[tuple[str, dict]]:
 
 
 def test_all_six_tutor_tools_are_registered_and_active():
-    assert set(REGISTERED_TOOLS.keys()) == {
+    assert {
         "read_lesson",
         "explain_deeper",
         "read_source",
         "flag_question",
         "revise_proposal",
         "regenerate_unit",
-    }
+    }.issubset(set(REGISTERED_TOOLS.keys()))
     assert all(meta["available"] is True for meta in REGISTERED_TOOLS.values())
 
 

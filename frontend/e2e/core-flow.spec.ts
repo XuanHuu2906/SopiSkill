@@ -1232,3 +1232,102 @@ test("Phase 11 Neuro-Symbolic ITS: 2-try hint, OLM 3-screen UI, active recall & 
   await expect(page.getByRole("heading", { name: "Ôn tập chủ động" })).toBeVisible({ timeout: 10_000 });
   await expectNoAxeViolations(page);
 });
+
+// Scenario #14: Phase 12 Inspectable Learner Memory (/profile) + Sopi Inline Visuals (render_visual)
+test("Phase 12: Profile Learner Memory CRUD & Sopi Tutor inline render_visual with zoom & reload persistence", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const email = `p12-e2e-${Date.now()}@sopi.test`;
+  await registerUser(page, email);
+
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  // 1. /profile -> Inspectable Learner Memory CRUD + reload persistence
+  await page.goto("/profile");
+  await expect(page.getByTestId("profile-learner-memory")).toBeVisible({ timeout: 10_000 });
+  await expectNoAxeViolations(page);
+
+  await page.getByTestId("memory-add-input").fill("Ưu tiên ví dụ Python và giải thích ngắn gọn");
+  await page.getByTestId("memory-add-submit").click();
+  await expect(page.getByText("Ưu tiên ví dụ Python và giải thích ngắn gọn")).toBeVisible({ timeout: 10_000 });
+
+  // Edit note inline
+  await page.getByTestId("memory-edit-btn").first().click();
+  await page.getByTestId("memory-edit-input").fill("Ưu tiên ví dụ Python ngắn gọn từng bước");
+  await page.getByTestId("memory-edit-save-btn").click();
+  await expect(page.getByText("Ưu tiên ví dụ Python ngắn gọn từng bước")).toBeVisible({ timeout: 10_000 });
+
+  // Toggle switch off, reload to verify DB persistence, then toggle back on
+  const toggleBtn = page.getByTestId("memory-toggle-switch").first();
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveAttribute("aria-checked", "false", { timeout: 10_000 });
+  await page.reload();
+  await expect(page.getByText("Ưu tiên ví dụ Python ngắn gọn từng bước")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByTestId("memory-toggle-switch").first()).toHaveAttribute("aria-checked", "false");
+  await page.getByTestId("memory-toggle-switch").first().click();
+  await expect(page.getByTestId("memory-toggle-switch").first()).toHaveAttribute("aria-checked", "true", {
+    timeout: 10_000,
+  });
+
+  // 2. Create a quick course -> open first lesson -> open Sopi Tutor -> request visual plot
+  await page.goto("/new");
+  await page.locator("#topic-input").fill("Hàm số bậc hai và đạo hàm");
+  await page.getByRole("button", { name: "Bắt đầu" }).click();
+  await page.waitForURL("**/new/interview?courseId=*");
+
+  for (let i = 0; i < 5; i += 1) {
+    await expect(page.locator(".flow-header-meta")).toHaveText(`Câu ${i + 1}/5`);
+    const textarea = page.locator("#interview-answer");
+    if (await textarea.isVisible().catch(() => false)) {
+      await textarea.fill("Học trực quan với ví dụ Python");
+    } else {
+      await page.locator('[role="group"]').last().getByRole("button").first().click();
+    }
+    const label = i === 4 ? "Gửi câu trả lời cuối" : "Câu tiếp theo";
+    await page.getByRole("button", { name: label }).click();
+  }
+
+  await page.waitForURL("**/new/proposal?courseId=*");
+  await page.getByRole("button", { name: "Tạo khóa học" }).click();
+  await page.waitForURL("**/course/*");
+
+  const firstLessonLink = page.locator('a[href^="/lesson/"]').first();
+  await expect(firstLessonLink).toBeVisible({ timeout: 60_000 });
+  await firstLessonLink.click();
+  await page.waitForURL("**/lesson/*");
+
+  const tutorInput = page.locator("#tutor-input");
+  if (!(await tutorInput.isVisible().catch(() => false))) {
+    await page.getByRole("button", { name: /Hỏi Sopi|Sopi/i }).first().click();
+  }
+  await expect(tutorInput).toBeVisible({ timeout: 10_000 });
+  await tutorInput.fill("Vẽ đồ thị minh họa hàm bậc hai và giải thích hệ số a");
+  await page.getByRole("button", { name: "Gửi" }).click();
+
+  // Verify inline FigureRenderer renders inside Sopi bubble + zoom modal works + 0 axe violations
+  await expect(page.getByTestId("tutor-visual-figure").first()).toBeVisible({ timeout: 20_000 });
+  await expectNoAxeViolations(page);
+
+  await page.getByTestId("tutor-visual-zoom-btn").first().click();
+  await expect(page.getByTestId("tutor-visual-zoom-modal")).toBeVisible({ timeout: 5_000 });
+  await page.getByTestId("tutor-visual-zoom-close").click();
+  await expect(page.getByTestId("tutor-visual-zoom-modal")).toHaveCount(0);
+
+  // Reload lesson page and re-open thread -> visual must persist from visuals_json
+  await page.reload();
+  if (!(await tutorInput.isVisible().catch(() => false))) {
+    await page.getByRole("button", { name: /Hỏi Sopi|Sopi/i }).first().click();
+  }
+  const threadSelect = page.locator("select").filter({ hasText: "Hội thoại mới" }).first();
+  await expect(threadSelect).toBeVisible({ timeout: 10_000 });
+  const firstThreadOpt = await threadSelect.locator("option").nth(1).getAttribute("value");
+  expect(firstThreadOpt).toBeTruthy();
+  await threadSelect.selectOption(firstThreadOpt!);
+  await expect(page.getByTestId("tutor-visual-figure").first()).toBeVisible({ timeout: 10_000 });
+
+  expect(consoleErrors).toEqual([]);
+});

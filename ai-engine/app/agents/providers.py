@@ -948,7 +948,7 @@ class OpenAICompatibleProvider:
             )
         return tool_calls_out, str(msg.content or ""), self._extract_usage(resp, started)
 
-    async def plan_tutor_tool_call(
+    async def plan_tutor_actions(
         self,
         *,
         user_message: str,
@@ -958,11 +958,12 @@ class OpenAICompatibleProvider:
         lesson_summary: str,
         source_brief: dict[str, Any] | None,
         history: list[dict[str, str]],
-    ) -> dict[str, Any] | None:
-        """Uses native OpenAI/DeepSeek Function Calling to select 1 of Sopi's allowed tools."""
+        max_tools: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Uses native OpenAI/DeepSeek Function Calling to select 1..2 of Sopi's allowed tools."""
         schemas = get_tutor_tool_schemas(allowed_tools)
         if not schemas:
-            return None
+            return []
 
         brief_hint = ""
         if isinstance(source_brief, dict) and source_brief.get("sections"):
@@ -974,8 +975,9 @@ class OpenAICompatibleProvider:
             brief_hint = "\nAvailable source_brief sections:\n" + "\n".join(sec_list)
 
         sys_p = (
-            f"You are Sopi's tool router (language={language}, entryPoint={entry_point}). "
-            "Choose the single best tool to call for the learner's latest message. "
+            f"You are Sopi's capability & tool router (language={language}, entryPoint={entry_point}). "
+            f"Choose 1 to {max(1, min(2, max_tools))} complementary tool(s) to call for the learner's latest message "
+            "(for example, `read_source` + `render_visual` when both citation and a diagram/plot help). "
             "Never invent answer keys or directly edit lessons; use `regenerate_unit` ONLY to prepare a confirmation preview.\n\n"
             f"{lesson_summary}{brief_hint}"
         )
@@ -988,18 +990,53 @@ class OpenAICompatibleProvider:
             messages=msgs,
             tools=schemas,
             tool_choice="auto",
-            max_tokens=400,
+            max_tokens=500,
             temperature=0.1,
         )
         if not tool_calls:
-            return None
-        first = tool_calls[0]
-        return {
-            "id": first["id"],
-            "name": first["name"],
-            "arguments": first["arguments"],
-            "usage": usage,
-        }
+            return []
+        planned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for call in tool_calls:
+            cname = str(call.get("name") or "")
+            if not cname or cname in seen:
+                continue
+            seen.add(cname)
+            planned.append(
+                {
+                    "id": call["id"],
+                    "name": cname,
+                    "arguments": call["arguments"],
+                    "usage": usage,
+                }
+            )
+            if len(planned) >= max(1, min(2, max_tools)):
+                break
+        return planned
+
+    async def plan_tutor_tool_call(
+        self,
+        *,
+        user_message: str,
+        entry_point: str,
+        language: str,
+        allowed_tools: list[str],
+        lesson_summary: str,
+        source_brief: dict[str, Any] | None,
+        history: list[dict[str, str]],
+    ) -> dict[str, Any] | None:
+        """Backward-compatible single-tool alias over `plan_tutor_actions`."""
+        actions = await self.plan_tutor_actions(
+            user_message=user_message,
+            entry_point=entry_point,
+            language=language,
+            allowed_tools=allowed_tools,
+            lesson_summary=lesson_summary,
+            source_brief=source_brief,
+            history=history,
+            max_tools=1,
+        )
+        return actions[0] if actions else None
 
     @staticmethod
     def _append_tool_history(
@@ -1223,19 +1260,33 @@ class OpenAICompatibleProvider:
             "If `read_source` returns `availableFigures`, you may set `sourceFigureId` on a `teach` block without `figure`."
             f"{img_note}"
         )
+        raw_memory = learner_profile.get("_learnerMemory") if isinstance(learner_profile, dict) else None
+        clean_profile = (
+            {k: v for k, v in learner_profile.items() if k != "_learnerMemory"}
+            if isinstance(learner_profile, dict)
+            else learner_profile
+        )
         user_ctx: dict[str, Any] = {
             "topic": topic,
             "unitTitle": unit_title,
             "lessonTitle": lesson_title,
             "language": language,
-            "learnerProfile": learner_profile,
+            "learnerProfile": clean_profile,
         }
         if isinstance(source_brief, dict):
             user_ctx["sourceBrief"] = source_brief
 
+        user_content = json.dumps(user_ctx, ensure_ascii=False)
+        if isinstance(raw_memory, dict):
+            from app.agents.memory_consolidator import format_learner_memory_prompt_block
+
+            mem_block = format_learner_memory_prompt_block(raw_memory)
+            if mem_block:
+                user_content = f"{user_content}\n\n{mem_block}"
+
         msgs: list[dict[str, Any]] = [
             {"role": "system", "content": sys_p},
-            {"role": "user", "content": json.dumps(user_ctx, ensure_ascii=False)},
+            {"role": "user", "content": user_content},
         ]
         self._append_tool_history(msgs, tool_history, turn)
 
@@ -1495,11 +1546,53 @@ class OpenAICompatibleProvider:
             f"Return valid JSON lesson in {language} with keys title and blocks "
             "(teach, mc, blank with exactly 1 ____, order, match, short)."
         )
+        raw_memory = learner_profile.get("_learnerMemory") if isinstance(learner_profile, dict) else None
+        clean_profile = (
+            {k: v for k, v in learner_profile.items() if k != "_learnerMemory"}
+            if isinstance(learner_profile, dict)
+            else learner_profile
+        )
         user_p = (
             f"Topic: {topic}\nUnit: {unit_title}\nLesson: {lesson_title}\n"
-            f"Profile: {json.dumps(learner_profile)}"
+            f"Profile: {json.dumps(clean_profile, ensure_ascii=False)}"
         )
+        if isinstance(raw_memory, dict):
+            from app.agents.memory_consolidator import format_learner_memory_prompt_block
+
+            mem_block = format_learner_memory_prompt_block(raw_memory)
+            if mem_block:
+                user_p = f"{user_p}\n\n{mem_block}"
         return await self._chat_json(sys_p, user_p, max_tokens=4000)
+
+    async def consolidate_learner_memory(
+        self,
+        *,
+        recent_turns: list[dict[str, Any]],
+        recent_mistakes: list[dict[str, Any]],
+        existing_notes: list[dict[str, Any]],
+        language: str = "vi",
+    ) -> dict[str, Any]:
+        """1-turn structured JSON consolidation of L1 traces into <=2 L2 notes + L3 summary."""
+        sys_p = (
+            f"You are SopiSkill's Learner Memory Consolidator responding in {language}. "
+            "Extract ONLY durable, explicitly stated learning preferences or repeated misconceptions from the provided L1 traces. "
+            "NEVER invent or hallucinate facts not present in the traces. "
+            "Do NOT duplicate existing notes. Return strict JSON: "
+            '{"newNotes": [{"layer": "l2_preference"|"l2_misconception"|"l2_fact", '
+            '"content": str (<=220 chars), "confidence": 0.5..1.0, "dedupeKey": str, "courseScoped": bool}], '
+            '"l3Summary": str (<=220 chars concise learner profile synthesis)}. '
+            "Return at most 2 items in `newNotes` (or empty list if nothing durable was expressed)."
+        )
+        user_p = json.dumps(
+            {
+                "recentTurns": recent_turns[:12],
+                "recentMistakes": recent_mistakes[:8],
+                "existingNotes": existing_notes[:20],
+            },
+            ensure_ascii=False,
+        )
+        data, _usage = await self._chat_json(sys_p, user_p, max_tokens=600)
+        return data if isinstance(data, dict) else {"newNotes": [], "l3Summary": ""}
 
     async def grade_short_dispute(
         self,

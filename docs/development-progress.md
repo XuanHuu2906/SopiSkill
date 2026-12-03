@@ -2,6 +2,38 @@
 
 > Ghi nhận trạng thái thực tế. Quy ước: **IMPLEMENTED** (có code) / **TESTED** (đã chạy và pass) / **NOT TESTED** (chưa chạy).
 
+## 2026-12-03 — Phase 12 — Inspectable Multi-Layer Learner Memory (L1/L2/L3) & Sopi Capability Dispatch + Inline Visuals (`render_visual`)
+
+- Repository / branch: SopiSkill · nhánh `feat/phase12-memory-sopi-capabilities` (tách từ `main` `918dfef`). Kế hoạch đã khóa: `plans/phase12_memory_and_sopi_capabilities_plan.md` (`DEC-032`).
+- **IMPLEMENTED:**
+  - **Phase 12A (`core-api` DB & Memory API):**
+    - Flyway `V12__learner_memory_and_tutor_visuals.sql`: tạo `core.learner_memory_notes` (`l2_preference | l2_misconception | l2_fact | l3_profile`, `user_locked`, `dedupe_key` partial unique index) và thêm `visuals_json`, `capabilities_json` vào `core.tutor_messages`.
+    - `LearnerMemoryService.java` & `LearnerMemoryController.java`: CRUD `/v1/me/memory*` (kiểm quyền tuyệt đối `user_id`, CSRF, rate limit, tối đa 50 notes/user, `sanitizeMemoryText` strip prompt injection/delimiter spoofing, `selectPromptSlice` ưu tiên `<= 8` mục active, `user_locked = true` chặn AI ghi đè, `upsertDeterministicMistakeMemory` tự lưu lỗi lặp `>= 2` lần tốn `0đ`).
+    - Cờ tắt nhanh `LEARNER_MEMORY_ENABLED` & `TUTOR_VISUALS_ENABLED` trong `application.yml` & `SopiProperties.java`.
+  - **Phase 12B (`ai-engine` + `core-api` Consolidation & Prompt Injection):**
+    - `ai-engine/app/agents/memory_consolidator.py` & `POST /internal/memory/consolidate`: trích xuất tất định song ngữ VI/EN + tổng hợp L3 `0đ` trên `MockProvider`, và 1-turn structured JSON trên LLM thật.
+    - Bơm `<<<LEARNER_MEMORY_START>>>...<<<LEARNER_MEMORY_END>>>` vào phần cuối system prompt của Sopi Tutor (`tutor_agent.py`) và Lesson Generator (`worker_llm.py`, `providers.py` cho `generate_course`, `regenerate_unit`, `generate_remedial`; không bơm vào Interview/Proposal).
+    - Nối trigger lỗi lặp `>= 2` lần trong `LessonController` & `LearnerController`, và trigger consolidate bất đồng bộ qua virtual thread trong `TutorController.relayAiStream` (`0ms` ảnh hưởng TTFB).
+  - **Phase 12C (`frontend` `/profile` Learner Memory UI):**
+    - `LearnerMemoryCard.tsx` + helpers `api.ts` + i18n `dictionaries.ts`: thẻ **"Sopi nhớ gì về bạn"** trên `/profile` với L3 tổng hợp + nút *"Làm mới tổng hợp"*, bộ lọc theo tầng, công tắc bật/tắt `aria-checked`, sửa inline, xóa, và form thêm tay kèm 3 chip gợi ý nhanh.
+  - **Phase 12D (`ai-engine` Sopi Capability Dispatch):**
+    - `tutor_capabilities.py`: 5 Capability (`socratic_explain | deep_solve | visualize_concept | source_verify | course_action`), phối hợp tối đa `2` tools/lượt, cắt giao chặt `allowedTools`, tắt hẳn `render_visual` khi `answer_fishing >= 0.80`.
+    - Mở rộng 1 request System-1 `<400ms` (`system_one.py`, `tutor_agent.py`) thêm `intent_capability` + `needs_visual` (`0` round-trip thêm) và `plan_tutor_actions` trong `providers.py` (giữ `plan_tutor_tool_call` tương thích ngược).
+  - **Phase 12E (`ai-engine` + `core-api` + `frontend` `render_visual`):**
+    - `tutor_visuals.py` + `figure_validator.validate_figure`: hỗ trợ 6 loại figure (`plot | diagram | table | formula | code | visual`) qua Python AST whitelist zero-`eval`, tối đa 1 hình/lượt, lỗi thì drop êm (`VISUAL_VALIDATION_FAILED`) không đứt SSE.
+    - `TutorController.java`: relay `event: visual` qua Redis Stream (`Last-Event-ID` replay), lưu bền `visuals_json` & `capabilities_json`, trả lại khi mở lại thread.
+    - `TutorPanel.tsx`: hiển thị inline `FigureRenderer` kèm nút **"Phóng to"** (modal `useModalPanel` có `Escape`/focus trap) và thông báo nhẹ khi Sopi cập nhật ghi nhớ.
+  - **Phase 12F (Contracts, E2E & Decision Log):**
+    - Cập nhật `contracts/public-api.yaml`, `contracts/internal-ai.yaml`, `docs/specs/17-DECISION-LOG.md` (`DEC-032`), và Playwright E2E Scenario #14 (`frontend/e2e/core-flow.spec.ts`).
+- **TESTED:**
+  - `ai-engine`: `cd ai-engine && ../backend/.venv/bin/python -m pytest -v -k "not test_live_"` → **`109 passed, 3 deselected`** (`test_phase12_memory_consolidator.py`, `test_phase12_tutor_capabilities.py`, `test_phase12_render_visual.py`) & `bandit -r app scripts -q` → **`0` findings**.
+  - `core-api`: `cd core-api && bash ./mvnw -B test` trên live PG 16 (Flyway `V12`) + Redis 7 + `ai-api` → **`34/34` PASSED** (`LearnerMemoryServiceTest`, `Phase12MemoryApiTest`, `Phase12VisualTutorTest`).
+  - `frontend`: `npm run lint` (`0` warnings), `npm run typecheck` (`0` errors), `NEXT_PUBLIC_API_URL=http://127.0.0.1:8080 npm run build` (`16/16` routes).
+  - Playwright E2E trên full Docker Compose (`deploy/docker-compose.yml`): `E2E_BACKEND_PORT=8080 E2E_FRONTEND_PORT=3010 E2E_REUSE_SERVERS=1 npx playwright test` → **`14/14` PASSED (`1.3m`, `0` console errors, `0` `axe-core` WCAG 2.1 AA violations)**.
+- **NOT TESTED:**
+  - Chạy live với `LLM_PROVIDER=deepseek` thật cho nhánh `consolidate_learner_memory` & `plan_tutor_actions` (toàn bộ kiểm thử chạy trên `MockProvider` + `MockSystemOneProvider` `0đ` theo chính sách mặc định; `MockProvider` không phải AI thật).
+- **ROLLBACK:** Thuần nhánh `feat/phase12-memory-sopi-capabilities`; Flyway `V12` thuần additive; tắt tức thì qua `LEARNER_MEMORY_ENABLED=false` / `TUTOR_VISUALS_ENABLED=false`.
+
 ## 2026-11-29 — Phase 11F — Dual-Process Neuro-Symbolic ITS (`System-1 Jev` + `System-2 LLM` + `Soft-Evidence Beta`)
 
 - Repository / branch: SopiSkill · nhánh `feat/phase11f-system1-jev` (tách từ `feat/phase11-neuro-symbolic-its` `d7138e3`). Kế hoạch đã chốt: `plans/phase11f_system1_jev_plan.md` (`DEC-031`).

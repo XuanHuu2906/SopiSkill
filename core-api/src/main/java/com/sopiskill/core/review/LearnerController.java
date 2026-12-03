@@ -8,6 +8,7 @@ import com.sopiskill.core.config.SopiProperties;
 import com.sopiskill.core.gamification.GamificationService;
 import com.sopiskill.core.internal.AiEngineClient;
 import com.sopiskill.core.lesson.PublicBlockProjector;
+import com.sopiskill.core.memory.LearnerMemoryService;
 import com.sopiskill.core.security.AuthPrincipal;
 import com.sopiskill.core.security.CsrfValidator;
 import com.sopiskill.core.security.RateLimiterService;
@@ -61,6 +62,7 @@ public class LearnerController {
     private final ObjectMapper mapper;
     private final AiEngineClient aiEngine;
     private final TransactionTemplate txTemplate;
+    private final LearnerMemoryService learnerMemory;
 
     public LearnerController(
             JdbcClient jdbc,
@@ -73,7 +75,8 @@ public class LearnerController {
             PublicBlockProjector projector,
             ObjectMapper mapper,
             AiEngineClient aiEngine,
-            TransactionTemplate txTemplate
+            TransactionTemplate txTemplate,
+            LearnerMemoryService learnerMemory
     ) {
         this.jdbc = jdbc;
         this.props = props;
@@ -86,6 +89,7 @@ public class LearnerController {
         this.mapper = mapper;
         this.aiEngine = aiEngine;
         this.txTemplate = txTemplate;
+        this.learnerMemory = learnerMemory;
     }
 
     public record ReviewGradeRequest(
@@ -881,7 +885,7 @@ public class LearnerController {
                     ansJson = "null";
                 }
                 UUID mistakeSkillId = resolveSkillIdForReview(courseId, lessonId, (UUID) card.get("skillId"), block);
-                jdbc.sql("""
+                Integer errCount = jdbc.sql("""
                         INSERT INTO core.learner_mistakes (
                             id, user_id, course_id, lesson_id, skill_id, block_index, content_version,
                             block_type, misconception_code, misconception_note, wrong_answer_json,
@@ -900,13 +904,18 @@ public class LearnerController {
                             status = 'open',
                             resolved_at = NULL,
                             last_seen_at = :now
+                        RETURNING error_count
                         """)
                         .param("id", UUID.randomUUID())
                         .param("uid", uid).param("cid", courseId).param("lid", lessonId).param("sid", mistakeSkillId)
                         .param("bidx", picked.blockIndex()).param("ver", contentVersion).param("btype", btype)
                         .param("mcode", misconceptionCode).param("mnote", diagnosticHint)
                         .param("wans", ansJson).param("now", Timestamp.from(now))
-                        .update();
+                        .query(Integer.class)
+                        .single();
+                if (errCount != null && errCount >= 2) {
+                    learnerMemory.upsertDeterministicMistakeMemory(uid, courseId, misconceptionCode, diagnosticHint, errCount);
+                }
             }
         }
 

@@ -11,6 +11,7 @@ import Icon from "@/components/ui/Icon";
 import { ProgressRing } from "@/components/ui/Progress";
 import { Skeleton, SkeletonStack } from "@/components/ui/Skeleton";
 import WeekChart from "@/components/gamification/WeekChart";
+import LearnerMemoryCard from "@/components/profile/LearnerMemoryCard";
 
 function formatJoined(iso: string | null | undefined): string {
   if (!iso) return "Thành viên SopiSkill";
@@ -287,6 +288,8 @@ export default function ProfilePage() {
           )}
         </section>
       )}
+
+      <LearnerMemoryCard enabled={isAuthenticated} />
 
       <section className="list-group" aria-label="Lối tắt tài khoản">
         <span className="list-group-title">Quản lý học tập</span>

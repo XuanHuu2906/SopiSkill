@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchTutorThread,
@@ -24,11 +25,13 @@ import { Button, IconButton } from "@/components/ui/Button";
 import Icon from "@/components/ui/Icon";
 import useModalPanel from "@/components/ui/useModalPanel";
 import ChangeCard from "@/components/tutor/ChangeCard";
+import FigureRenderer, { type LessonFigure } from "@/components/lesson/FigureRenderer";
 
 const TOOL_LABELS: Record<string, string> = {
   read_lesson: "Đọc bài học",
   explain_deeper: "Giải thích sâu hơn",
   read_source: "Tra cứu nguồn",
+  render_visual: "Vẽ minh họa tương tác",
   flag_question: "Gắn cờ câu hỏi",
   revise_proposal: "Chỉnh đề cương",
   regenerate_unit: "Đề xuất viết lại chương",
@@ -36,10 +39,10 @@ const TOOL_LABELS: Record<string, string> = {
 
 const PROMPT_CHIPS_BY_ENTRY: Record<TutorEntryPoint, string[]> = {
   tab: [
+    "Vẽ đồ thị / sơ đồ minh họa",
     "Giải thích trong 30 giây",
     "Cho mình một ví dụ thực tế",
     "Phần này quá khó, viết lại chương giúp mình",
-    "Báo lỗi câu hỏi này",
   ],
   wrong_answer: [
     "Vì sao đáp án của mình chưa đúng?",
@@ -48,10 +51,10 @@ const PROMPT_CHIPS_BY_ENTRY: Record<TutorEntryPoint, string[]> = {
     "Báo lỗi câu hỏi này",
   ],
   teach_block: [
+    "Vẽ đồ thị / sơ đồ minh họa",
     "Giải thích trực quan hơn",
     "Phần này áp dụng ở đâu?",
     "Đối chiếu với nguồn tài liệu",
-    "Mình nên lưu ý gì nhất?",
   ],
   term: [
     "Giải thích thuật ngữ này bằng đời thường",
@@ -93,6 +96,7 @@ interface ChatMessage {
   status: "pending" | "streaming" | "completed" | "failed" | "cancelled";
   errorCode?: string | null;
   citations?: TutorCitation[];
+  visuals?: LessonFigure[];
   unverified?: UnverifiedPointer[];
   insufficientEvidence?: boolean;
 }
@@ -161,6 +165,16 @@ export default function TutorPanel({
   const terminalSeenRef = useRef<boolean>(false);
   const [stopping, setStopping] = useState(false);
   const [toolNotes, setToolNotes] = useState<ToolNote[]>([]);
+  const [expandedVisual, setExpandedVisual] = useState<LessonFigure | null>(null);
+  const [memorySavedHint, setMemorySavedHint] = useState(false);
+  const visualModalRef = useRef<HTMLDivElement | null>(null);
+
+  useModalPanel({
+    open: Boolean(expandedVisual),
+    onClose: () => setExpandedVisual(null),
+    panelRef: visualModalRef,
+    modal: true,
+  });
 
   const threads = useQuery({
     queryKey: threadsKey,
@@ -222,6 +236,7 @@ export default function TutorPanel({
                     : "pending",
             errorCode: m.errorCode,
             citations: m.citations,
+            visuals: Array.isArray(m.visuals) ? (m.visuals as unknown as LessonFigure[]) : [],
             unverified: [],
             insufficientEvidence: m.role === "assistant" && m.citations.length === 0,
           }))
@@ -311,6 +326,19 @@ export default function TutorPanel({
           code: event.data.code,
         },
       ]);
+      return;
+    }
+    if (event.event === "visual" && event.data.figure) {
+      const targetId = event.data.messageId ?? messageIdRef.current;
+      const fig = event.data.figure as unknown as LessonFigure;
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== targetId) return m;
+          const existing = m.visuals ?? [];
+          if (existing.length >= 1) return m;
+          return { ...m, visuals: [...existing, fig] };
+        })
+      );
       return;
     }
     if (event.event === "cancelled") {
@@ -424,6 +452,18 @@ export default function TutorPanel({
 
       queryClient.invalidateQueries({ queryKey: threadsKey });
       queryClient.invalidateQueries({ queryKey: usageKey });
+      const lowQ = question.toLowerCase();
+      if (
+        lowQ.includes("thích") ||
+        lowQ.includes("ưu tiên") ||
+        lowQ.includes("ngắn gọn") ||
+        lowQ.includes("từng bước") ||
+        lowQ.includes("python") ||
+        lowQ.includes("prefer") ||
+        lowQ.includes("concise")
+      ) {
+        setMemorySavedHint(true);
+      }
     } catch (err) {
       if (controller.signal.aborted) {
         setMessages((prev) =>
@@ -639,6 +679,44 @@ export default function TutorPanel({
         )}
 
         {notice && <p className="caption">{notice}</p>}
+        {memorySavedHint && (
+          <div
+            role="status"
+            data-testid="tutor-memory-saved-notice"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "6px 10px",
+              borderRadius: 8,
+              background: "var(--surface-tint, rgba(37,99,235,0.08))",
+              fontSize: 12,
+              marginBottom: 8,
+            }}
+          >
+            <span>
+              Sopi đã cập nhật ghi nhớ học tập của bạn.{" "}
+              <Link href="/profile" className="link">
+                Xem/sửa trên Hồ sơ
+              </Link>
+            </span>
+            <button
+              type="button"
+              aria-label="Đóng thông báo bộ nhớ"
+              onClick={() => setMemorySavedHint(false)}
+              style={{
+                border: "none",
+                background: "transparent",
+                cursor: "pointer",
+                fontSize: 12,
+                color: "inherit",
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         <div className="tutor-scroll" ref={listRef} role="log" aria-live="polite" aria-relevant="additions text">
           {messages.length === 0 && (
@@ -675,6 +753,45 @@ export default function TutorPanel({
               ) : (
                 <div className="bubble-assistant">
                   {message.content}
+                  {message.role === "assistant" && message.visuals && message.visuals.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        display: "grid",
+                        gap: 8,
+                        maxWidth: "100%",
+                        overflowX: "auto",
+                      }}
+                    >
+                      {message.visuals.map((fig, vIdx) => (
+                        <div
+                          key={`${message.id}-vis-${vIdx}`}
+                          data-testid="tutor-visual-figure"
+                          style={{
+                            border: "1px solid var(--border-subtle, rgba(0,0,0,0.12))",
+                            borderRadius: 10,
+                            padding: 8,
+                            background: "var(--surface, #fff)",
+                            maxWidth: "100%",
+                            overflowX: "auto",
+                          }}
+                        >
+                          <FigureRenderer figure={fig} />
+                          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => setExpandedVisual(fig)}
+                              data-testid="tutor-visual-zoom-btn"
+                            >
+                              Phóng to
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {message.status === "streaming" && (
                     <span className="tutor-caret" aria-hidden="true">
                       ▍
@@ -809,6 +926,58 @@ export default function TutorPanel({
           </p>
         )}
       </div>
+
+      {expandedVisual && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Phóng to hình minh họa từ Sopi"
+          ref={visualModalRef}
+          tabIndex={-1}
+          data-testid="tutor-visual-zoom-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setExpandedVisual(null);
+          }}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 1200,
+            background: "rgba(15, 23, 42, 0.6)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+          }}
+        >
+          <div
+            style={{
+              width: "min(860px, 100%)",
+              maxHeight: "90vh",
+              overflowY: "auto",
+              borderRadius: 14,
+              background: "var(--surface, #fff)",
+              padding: 18,
+              boxShadow: "0 20px 50px rgba(0,0,0,0.28)",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <strong style={{ fontSize: 15 }}>
+                {expandedVisual.title || "Minh họa tương tác từ Sopi"}
+              </strong>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setExpandedVisual(null)}
+                data-testid="tutor-visual-zoom-close"
+              >
+                Đóng
+              </Button>
+            </div>
+            <FigureRenderer figure={expandedVisual} />
+          </div>
+        </div>
+      )}
     </>
   );
 }

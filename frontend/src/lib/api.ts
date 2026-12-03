@@ -280,6 +280,8 @@ export interface TutorMessage {
   errorCode: string | null;
   finishReason: string | null;
   citations: TutorCitation[];
+  visuals?: Record<string, unknown>[];
+  capabilities?: string[];
   createdAt: string | null;
 }
 
@@ -396,6 +398,7 @@ export interface TutorStreamEvent {
     | "heartbeat"
     | "cancelled"
     | "tool"
+    | "visual"
     | "citations"
     | "confirm"
     | "proposal_revised"
@@ -414,9 +417,12 @@ export interface TutorStreamEvent {
     reason?: string;
     partial?: boolean;
     name?: string;
+    capability?: string;
     status?: string;
     summary?: string;
     durationMs?: number;
+    visualIndex?: number;
+    figure?: Record<string, unknown>;
     // Phase 5 confirm / proposal_revised / restarted payloads
     actionId?: string;
     toolName?: string;
@@ -1672,5 +1678,79 @@ export function unregisterWebPush(endpoint?: string): Promise<{ removed: number 
   return api<{ removed: number }>("/v1/push/register", {
     method: "DELETE",
     body: endpoint ? { endpoint } : {},
+  });
+}
+
+// ---------- Phase 12: Inspectable Multi-Layer Learner Memory (L2/L3) ----------
+
+export type LearnerMemoryLayer =
+  | "l2_preference"
+  | "l2_misconception"
+  | "l2_fact"
+  | "l3_profile";
+
+export type LearnerMemoryOrigin = "auto_tutor" | "auto_mistake" | "user_manual";
+
+export interface LearnerMemoryNote {
+  id: string;
+  courseId: string | null;
+  layer: LearnerMemoryLayer;
+  origin: LearnerMemoryOrigin;
+  content: string;
+  confidence: number;
+  enabled: boolean;
+  userLocked: boolean;
+  evidenceRef?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LearnerMemoryResponse {
+  enabled: boolean;
+  summary: LearnerMemoryNote | null;
+  items: LearnerMemoryNote[];
+  activeCount: number;
+  totalCount: number;
+  maxNotes: number;
+}
+
+export function fetchLearnerMemory(): Promise<LearnerMemoryResponse> {
+  return api<LearnerMemoryResponse>("/v1/me/memory");
+}
+
+export function createLearnerMemory(body: {
+  layer?: Exclude<LearnerMemoryLayer, "l3_profile">;
+  content: string;
+  courseId?: string;
+}): Promise<LearnerMemoryNote> {
+  return api<LearnerMemoryNote>("/v1/me/memory", {
+    method: "POST",
+    body,
+  });
+}
+
+export function updateLearnerMemory(
+  memoryId: string,
+  patch: { content?: string; enabled?: boolean }
+): Promise<LearnerMemoryNote> {
+  return api<LearnerMemoryNote>(`/v1/me/memory/${memoryId}`, {
+    method: "PATCH",
+    body: patch,
+  });
+}
+
+export function deleteLearnerMemory(memoryId: string): Promise<void> {
+  return api<void>(`/v1/me/memory/${memoryId}`, {
+    method: "DELETE",
+  });
+}
+
+export function consolidateLearnerMemory(): Promise<
+  LearnerMemoryResponse & {
+    consolidation?: { addedCount: number; updatedL3: boolean; addedNotes: string[] };
+  }
+> {
+  return api("/v1/me/memory/consolidate", {
+    method: "POST",
   });
 }

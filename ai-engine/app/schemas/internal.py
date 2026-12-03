@@ -160,11 +160,13 @@ class TutorStreamInternalRequest(BaseModel):
     delayMs: int = Field(default=0, ge=0, le=2000)
     history: list[TutorHistoryItem] = Field(default_factory=list, max_length=40)
     ragEnabled: bool = False
+    learnerMemory: dict[str, Any] | None = None
     allowedTools: list[
         Literal[
             "read_lesson",
             "explain_deeper",
             "read_source",
+            "render_visual",
             "flag_question",
             "revise_proposal",
             "regenerate_unit",
@@ -174,6 +176,7 @@ class TutorStreamInternalRequest(BaseModel):
             "read_lesson",
             "explain_deeper",
             "read_source",
+            "render_visual",
             "flag_question",
             "revise_proposal",
             "regenerate_unit",
@@ -313,3 +316,27 @@ class ConceptTransferMatch(BaseModel):
 class ConceptIndexMatchResponse(BaseModel):
     indexedCount: int = Field(ge=0)
     matches: list[ConceptTransferMatch] = Field(default_factory=list)
+
+
+class MemoryConsolidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    userId: str = Field(min_length=1, max_length=128)
+    courseId: str | None = Field(default=None, max_length=128)
+    language: Literal["vi", "en"] = "vi"
+    recentTurns: list[dict[str, Any]] = Field(default_factory=list, max_length=24)
+    recentMistakes: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    existingNotes: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+
+
+class MemoryCandidateOut(BaseModel):
+    layer: Literal["l2_preference", "l2_misconception", "l2_fact"] = "l2_preference"
+    content: str
+    confidence: float = Field(default=0.80, ge=0.0, le=1.0)
+    dedupeKey: str = ""
+    courseScoped: bool = False
+
+
+class MemoryConsolidateResponse(BaseModel):
+    newNotes: list[MemoryCandidateOut] = Field(default_factory=list)
+    l3Summary: str = ""
