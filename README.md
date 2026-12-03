@@ -1,171 +1,136 @@
-# AI Learning Platform
+# SopiSkill — Neuro-Symbolic AI Learning Platform
 
-Nền tảng học tập dùng AI: biến chủ đề thành khóa học có cấu trúc (phỏng vấn → proposal → generation) kèm bài học tương tác và chấm điểm tự động.
+Nền tảng học tập cá nhân hóa ứng dụng AI: biến chủ đề bất kỳ hoặc tài liệu cá nhân (`.pdf`, `.docx`, `.epub`, `.md`, `.txt`) thành khóa học vi mô có cấu trúc (**Phỏng vấn → Đề cương → Sinh bài học → Reel giảng bài → Ôn tập Active Recall & Sopi Tutor Socratic**).
 
-> Xây dựng độc lập, tham khảo phát hiện hành vi/giao thức từ hai báo cáo phân tích (`polyskill-analysis-report.md`, `polyskill-dynamic-analysis.md`). Không sao chép mã nguồn hay tài sản của hệ thống được phân tích.
+> SopiSkill là dự án độc lập. Mọi phân tích sản phẩm tham khảo chỉ dùng để đối chiếu hành vi người dùng; không sao chép mã nguồn, tài sản hay prompt độc quyền.
 
-## Kiến trúc
+---
 
-- **Frontend:** Next.js 15 + TypeScript + TanStack Query
-- **Backend:** FastAPI + Python 3.13 + SQLAlchemy (async) + Alembic
-- **DB:** PostgreSQL 16 (pgvector khi triển khai RAG)
-- **Background:** Redis + Celery
-- **LLM:** Provider abstraction — MockProvider (mặc định, deterministic) / adapter thật qua env
+## Tính năng nổi bật
 
-Chi tiết: `docs/architecture.md`, `docs/database-design.md`.
+- **Tạo khóa học từ chủ đề hoặc tài liệu riêng (Multi-Format & Section-Scoped):**
+  - Tải lên trực tiếp **PDF, Word (`.docx`), EPUB, Markdown (`.md`), văn bản (`.txt`)** (tối đa `25 MB`, trích xuất an toàn với `defusedxml` & chống zip-bomb).
+  - Tự động tóm tắt cấu trúc tài liệu (`sourceBrief.sections`) và cho phép **tick chọn đúng các chương/mục muốn học** để Interview, Planner và Lesson Generator bám sát phạm vi đã chọn.
+- **Kho tri thức mở (Open Library Knowledge Foundation):**
+  - Hỗ trợ Hybrid RAG (`pgvector` HNSW + BM25 RRF) kèm cầu nối truy vấn song ngữ **Việt ↔ Anh** và cô lập tuyệt đối giữa thư viện công cộng (`system:public_library`) với nguồn riêng tư của từng user.
+  - Đã kiểm chứng nạp **491 giáo trình/tài liệu mở** (`545.425` chunks sạch, `3.202` hình minh họa WebP trên MinIO) với kiểm định citation locator tất định.
+- **Neuro-Symbolic Adaptive ITS & Dual-Process Grading (Phase 11 + 11F):**
+  - **Bayesian Mastery × FSRS-6 DSR × Soft-Evidence Beta:** Theo dõi độ thành thạo theo từng khái niệm (Q-Matrix 2–3 khái niệm/bài), chuyển giao tri thức xuyên khóa học (`rag.learner_concept_vectors`), 100% Active Recall tại `/review` và Open Learner Model (OLM) 3 màn hình.
+  - **2-Try Graduated Hint (`0 Answer Key Leak`):** Đáp án luôn khóa trên server; lần sai 1 chỉ gợi ý chẩn đoán + số ý cốt lõi đạt được, lần sai 2+ mới mở đáp án và bảng kiểm `keyPointChecks`.
+  - **Dual-Process `System-1 Jev` + `System-2 LLM`:** Chấm câu tự luận theo thác tin cậy (Confidence-Gated Cascade), chặn bẫy phủ định & prompt injection, QA kiểm lỗi quiz song song, và tiền phân loại Sopi Tutor `<400ms` (khóa cứng Socratic khi phát hiện câu đáp án).
+- **Hệ thống 8 AI Agents & Sopi Socratic Tutor (SSE):**
+  - 8 Agent chuyên biệt (Source Research, Source Brief, Interview & Planner, Lesson Generator, 2-Tier Validator/QA, Reel Script, Short-Answer Grader, Sopi Tutor 6 tools).
+  - Sopi Tutor streaming SSE hỗ trợ `Last-Event-ID` reconnect đa pod và `/stop` tức thì qua Redis Pub/Sub.
+- **Multimodal GenUI & 2-Phase Narrated Reel Engine:**
+  - Hiển thị công thức KaTeX, khối code tô màu cú pháp, 6 loại hình vẽ/đồ thị hàm số tương tác (`FunctionPlotSvg` zero-`eval` với thanh trượt tham số) và hình gốc xác thực từ MinIO.
+  - **Reel Player** phát 11 loại scene kèm giọng đọc TTS đồng bộ phụ đề karaoke theo từng từ và bộ nhớ đệm ngoại tuyến (IndexedDB + Service Worker).
 
-## Chạy local (Docker Compose)
+---
+
+## Kiến trúc Polyglot
+
+| Thành phần | Công nghệ & Vai trò |
+|---|---|
+| **`frontend/`** | Next.js 15, TypeScript, TanStack Query, KaTeX, IndexedDB Offline + Service Worker (PWA). |
+| **`core-api/`** | Spring Boot 3.4 (Java, Virtual Threads), REST API `/v1/*`, JWT HttpOnly + CSRF + Argon2id, Rate Limiting, Gamification, Bayesian Mastery & FSRS-6, Flyway (`V1..V11` trên schema `core`). |
+| **`ai-engine/`** | Python FastAPI (`ai-api` nội bộ ký HMAC) + Redis Streams workers (`ai-worker-llm`, `ai-worker-ingest`), 8 Agents, Hybrid RAG `pgvector`, System-1 Jev, Reel Compiler & TTS, Alembic (`0001..0004` trên schema `rag`). |
+| **Hạ tầng dữ liệu** | PostgreSQL 16 (`pgvector/pgvector:pg16`), Redis 7 (Streams + Pub/Sub + Rate Limit), MinIO S3 (tài liệu nguồn, hình minh họa WebP, audio Reel). |
+| **Triển khai K8s** | Helm Chart production-grade (`deploy/k8s/sopiskill/`) với HPA, KEDA `ScaledObject` theo Redis Streams, Split Nginx Ingress (tắt buffering riêng cho SSE), Migration Hook & Maintenance CronJob. |
+
+> Mặc định tất cả provider chạy ở chế độ **`mock` (`0đ` chi phí)**: `LLM_PROVIDER=mock`, `SYSTEM_ONE_PROVIDER=mock`, `TTS_PROVIDER=mock`, `EMBEDDING_PROVIDER=hashing`. Khi có API key, chuyển sang `deepseek` / `openai_compatible` / `jev` / `local` qua biến môi trường trong `.env`.
+
+---
+
+## Chạy nhanh bằng Docker Compose (Polyglot Stack)
 
 ```bash
 cp .env.example .env
-# BẮT BUỘC: sinh JWT secret
-python -c "import secrets; print(secrets.token_urlsafe(48))"   # dán vào JWT_SECRET trong .env
-docker compose up --build -d
+# Sinh secret cho JWT và xác thực nội bộ trong .env nếu cần
+docker compose -f deploy/docker-compose.yml up -d --build --wait
 ```
 
-- Frontend: http://localhost:3000 (truy cập bằng `127.0.0.1` nếu `localhost` chậm trên Windows)
-- Backend API: http://localhost:8001 (docs: `/docs`)
-- PostgreSQL host: port **5433** (tránh xung đột PostgreSQL local), Redis: 6379
-- **Auth bắt buộc:** mở `/login` để đăng ký/đăng nhập (email + mật khẩu ≥ 8 ký tự). Session bằng HttpOnly cookie.
-- Demo header `X-User-Id` **mặc định tắt** — chỉ bật bằng `ALLOW_DEMO_HEADER=true` + `ENV=development` cho local.
+| Dịch vụ | Địa chỉ local mặc định |
+|---|---|
+| Frontend (Next.js) | `http://127.0.0.1:3010` |
+| Core API (Spring Boot) | `http://127.0.0.1:8080` (`/ready`) |
+| AI Engine API (nội bộ) | `http://127.0.0.1:8010` (`/ready`) |
+| PostgreSQL 16 + pgvector | `127.0.0.1:5439` |
+| Redis 7 | `127.0.0.1:6380` |
+| MinIO S3 / Console | `127.0.0.1:9010` / `http://127.0.0.1:9011` |
 
-> Lưu ý Windows: `localhost` có thể ưu tiên IPv6 `[::1]` gây chậm ~8s/request khi truy cập port do Docker publish. Dùng `http://127.0.0.1:8001` / `http://127.0.0.1:3000`.
+> **Lưu ý Windows/WSL2:** Ưu tiên dùng `127.0.0.1` thay cho `localhost` để tránh độ trễ phân giải IPv6 `[::1]`.
 
-## Chạy local (không Docker)
+---
 
+## Kiểm thử & Đánh giá
+
+### 1. AI Engine (Python `pytest` + `bandit`)
 ```bash
-# Backend
-cd backend
-python -m venv .venv && .venv\Scripts\activate   # Windows
-pip install -r requirements.txt
-# cần PostgreSQL + Redis đang chạy, hoặc dùng chế độ fallback:
-uvicorn app.main:app --reload --port 8000
-
-# Worker (nếu có Redis)
-celery -A app.worker.celery_app worker --loglevel=info --pool=solo
-
-# Frontend
-cd frontend
-npm install
-npm run dev
+cd ai-engine
+../backend/.venv/bin/python -m pytest -v -k "not test_live_"
+../backend/.venv/bin/python -m bandit -r app scripts -q
 ```
 
-Backend có **fallback mode**: nếu `REDIS_URL` không cấu hình/không kết nối được, generation task chạy inline trong request thread (vẫn bất đồng bộ về mặt trạng thái job — client vẫn poll).
-
-## Luồng dùng thử
-
-1. Mở http://localhost:3000/login → đăng ký tài khoản (email + mật khẩu).
-2. Nhập chủ đề, ví dụ "Python cho người mới".
-3. Trả lời 5 câu phỏng vấn.
-4. Xem proposal → Approve.
-5. Màn hình generating tự poll mỗi 2s → khóa học sẵn sàng.
-6. Mở bài học → làm quiz → xem điểm + XP.
-7. Tải lại trang / đăng nhập lại — dữ liệu vẫn còn (lưu DB theo user).
-
-## Kiểm thử
-
+### 2. Core API (Spring Boot Maven)
 ```bash
-cd backend
-pip install -r requirements-dev.txt   # runtime + bandit/pip-audit cho CI gate
-pytest -q
+cd core-api
+# Unit tests không cần DB
+./mvnw -B test -Dtest="*BriefScopingTest,*ProjectorTest,*SchedulerTest,*MasteryServiceTest" -q
 
-# Static security + dependency audit (P6.1, chạy local giống CI)
-python -m bandit -r app -q
-PYTHONUTF8=1 python -m pip_audit -r requirements.txt --progress-spinner off
-
-# E2E acceptance (cần Docker stack đang chạy; mặc định http://127.0.0.1:8001)
-E2E_BASE=http://127.0.0.1:8001 python e2e_acceptance.py
+# Full integration suite (yêu cầu PostgreSQL 5439 + Redis 6380 đang chạy)
+./mvnw -B test
 ```
 
+### 3. Frontend (Lint, Typecheck, Build & Playwright E2E)
 ```bash
 cd frontend
 npm ci
-npm run lint        # eslint . --max-warnings=0
-npm run typecheck   # tsc --noEmit
-npm run build
-npm audit --omit=dev --audit-level=high
+npm run lint          # eslint . --max-warnings=0
+npm run typecheck     # tsc --noEmit
+NEXT_PUBLIC_API_URL=http://127.0.0.1:8080 npm run build
+
+# E2E trên stack Docker đang chạy (kèm axe-core WCAG 2.1 AA)
+E2E_REUSE_SERVERS=1 E2E_BACKEND_PORT=8080 E2E_FRONTEND_PORT=3010 npm run test:e2e
 ```
 
-CI (`.github/workflows/ci.yml`, P6.1) chạy đúng các lệnh trên, cộng thêm migration
-`upgrade head → downgrade -1 → upgrade head` trên PostgreSQL rỗng và race test
-`-k postgres_concurrency` trên PostgreSQL thật. Chi tiết: `docs/specs/25-P61-CI-PIPELINE.md`.
+### 4. Bộ thực nghiệm đánh giá học thuật (`0đ` offline / tùy chọn `--live`)
+```bash
+cd ai-engine
+../backend/.venv/bin/python tests/eval/eval_adaptive_its.py --write-report
+../backend/.venv/bin/python tests/eval/eval_system1_jev.py
+../backend/.venv/bin/python tests/eval/eval_library_course_quality.py
+```
 
-Kết quả mới nhất (2026-11-03): **699 unit+integration tests pass trên Windows / 697 trên
-Linux sạch (+31 skip, gồm 29 PostgreSQL race tests riêng khi có `POSTGRES_TEST_URL`)**.
-Mock provider vẫn là mặc định. Adapter LLM thật (OpenAI-compatible) có mocked tests và đã
-smoke test thật 3 request qua Deploy.com/DeepSeek (xem `docs/llm-provider.md`);
-real-provider trong CI vẫn **BLOCKED** (tốn phí). Chi tiết: `docs/development-progress.md`,
-`docs/llm-provider.md`, `docs/source-first-architecture.md`.
+---
 
-## Alembic migration
+## API chính (`/v1`)
 
-- Backend container tự chạy `alembic upgrade head` trước khi start (idempotent).
-- DB cũ tạo bằng `create_all()`: xem runbook `docs/migration-runbook.md` (backup → so khớp schema → stamp → upgrade, không mất dữ liệu).
-- Tạo migration mới: `cd backend && alembic revision --autogenerate -m "..."` (kiểm tra lại trước khi chạy).
-
-## API chính (v1)
-
-| Method | Path | Mô tả |
+| Method | Endpoint | Mô tả |
 |---|---|---|
-| POST | `/v1/auth/register` | Đăng ký `{email, password}` → 201 + session cookie |
-| POST | `/v1/auth/login` | Đăng nhập → session cookie (HttpOnly) |
-| POST | `/v1/auth/logout` | Đăng xuất (cần CSRF) |
-| GET | `/v1/auth/me` | User hiện tại (401 nếu chưa đăng nhập) |
-| POST | `/v1/courses` | Tạo course `{topic, clientCourseId}` (idempotent, cần CSRF) |
-| POST | `/v1/courses/{id}/interview/answer` | Trả lời câu `{position, answer}` (0..4) |
-| GET | `/v1/courses/{id}/proposal` | Proposal hiện tại |
-| POST | `/v1/courses/{id}/approve` | Duyệt → tạo generation job |
-| GET | `/v1/courses/{id}/generation` | Trạng thái job (poll 2s) |
-| POST | `/v1/courses/{id}/retry` | Thử sinh lại |
-| GET | `/v1/courses` | **Dashboard**: danh sách course của chính user (limit/offset, tiến độ, resume) |
-| GET | `/v1/courses/{id}` | Course + path |
-| GET | `/v1/lessons/{id}` | **Public blocks** (không có answer key; order/match trả id đã shuffle) + `grounding` + `citations` |
-| POST | `/v1/lessons/{id}/attempts` | Nộp quiz — chấm deterministic từ private key trong DB; idempotent theo `clientAttemptId` |
-| POST | `/v1/sources` | Đăng ký nguồn metadata `{sourceType, title, canonicalUrl?, …}` (luôn `unverified`, cần CSRF) |
-| GET | `/v1/sources` | Nguồn public + nguồn private của chính user |
-| GET | `/v1/sources/discover` | Tìm nguồn qua adapter `curated`/`mock` (không network) |
-| GET | `/v1/sources/{id}` | Metadata nguồn (private của người khác ⇒ 404) |
-| GET | `/v1/sources/{id}/evaluation` | Đánh giá chất lượng nguồn (metadata-only, có giới hạn) |
-| POST | `/v1/courses/{id}/sources` | Liên kết nguồn với course (idempotent) |
-| GET | `/v1/courses/{id}/sources` | Nguồn đã liên kết + trạng thái grounding |
-| POST | `/v1/courses/{id}/research-runs` | **P2.SR**: chạy Source Research Agent (503 nếu flag tắt; idempotent theo fingerprint) |
-| GET | `/v1/courses/{id}/research-runs` | Danh sách lần nghiên cứu của course |
-| GET | `/v1/courses/{id}/research-runs/{runId}` | Chi tiết một lần nghiên cứu (cross-user ⇒ 404) |
-| POST | `/v1/courses/{id}/research-runs/{runId}/accept` | Đưa nguồn `metadata_verified` vào registry (run mock ⇒ 409) |
+| `POST` | `/v1/auth/register`, `/v1/auth/login`, `/v1/auth/logout` | Xác thực HttpOnly JWT + CSRF |
+| `POST` | `/v1/sources/upload` | Cấp presigned URL tải lên `.pdf`, `.docx`, `.epub`, `.md`, `.txt` (`<= 25 MB`) |
+| `POST` | `/v1/sources/{sourceId}/ingest` | Kích hoạt trích xuất, lập chỉ mục RAG & sinh `sourceBrief` |
+| `GET` | `/v1/sources/discover` | Tìm giáo trình/nguồn công cộng xếp hạng sư phạm |
+| `GET` | `/v1/library/figures/{sourceId}/{figureId}` | Proxy hình minh họa WebP từ MinIO (kiểm quyền sở hữu/public) |
+| `POST` | `/v1/courses` | Tạo khóa học từ chủ đề hoặc `sourceId` + tùy chọn `selectedSectionAnchors` |
+| `POST` | `/v1/courses/{id}/interview/answer` | Trả lời phỏng vấn chẩn đoán đầu vào |
+| `GET` / `POST` | `/v1/courses/{id}/proposal`, `/approve`, `/generation` | Xem/duyệt đề cương và theo dõi tiến độ sinh bài học |
+| `GET` | `/v1/lessons/{id}` & `/reel/audio/{clipId}` | Lấy `publicBlocks` (`0` answer keys), `citations`, `attributions` và Reel |
+| `POST` | `/v1/lessons/{id}/check`, `/attempts` | Kiểm tra từng câu (2-Try Hint) & nộp bài chấm server-side |
+| `POST` | `/v1/courses/{id}/tutor/stream`, `/stop` | Sopi Socratic Tutor SSE (hỗ trợ `Last-Event-ID` & hủy đa pod) |
+| `GET` / `POST` | `/v1/reviews/due`, `/v1/reviews/{cardId}/submit` | Ôn tập Active Recall chuẩn FSRS-6 DSR |
+| `GET` | `/v1/me/knowledge-map` | Bản đồ tri thức (OLM) & Sổ lỗi sai |
 
-## Source-First (P3.0)
+Chi tiết đầy đủ: [`contracts/public-api.yaml`](contracts/public-api.yaml) và [`contracts/internal-ai.yaml`](contracts/internal-ai.yaml).
 
-Đã triển khai **Source Registry + Evidence/Citation Contract + tích hợp tối thiểu vào luồng sinh
-bài học**. Điểm cần hiểu đúng:
+---
 
-- Nguồn mới tạo **luôn** `unverified`; URL hợp lệ không làm nguồn đáng tin.
-- P3.0 **chưa ingest nội dung** ⇒ bài học luôn `general_ai_knowledge`, citation ở trạng thái
-  `unverified`/`unavailable`. Không có "đã xác minh" giả.
-- Bốn cấp kiểm chứng (metadata / locator / evidence / corroboration) được tách biệt; RAG thật là P4.
-- Chi tiết + checklist chuyển sang P4: `docs/source-first-architecture.md`.
+## Tài liệu kỹ thuật
 
-## Source Research Agent (P2.SR)
-
-Module nghiên cứu nguồn độc lập, **mặc định TẮT** (`SOURCE_RESEARCH_ENABLED=false`).
-
-- Tìm nguồn qua adapter `mock`/`curated` — **không gọi internet** trong phase này.
-- Agent chỉ kết luận `discovered` hoặc `metadata_verified`; `content_available` /
-  `evidence_verified` bị validator từ chối vì chưa có ingestion nội dung.
-- Không cấp `sourceId` registry cho agent; nguồn chỉ vào `sources` khi accept và vẫn `unverified`.
-- Idempotent theo `UNIQUE(course_id, request_fingerprint)`; timeout + bounded tool calls.
-- Chi tiết: `docs/source-research-agent.md`.
-
-## Trạng thái triển khai
-
-Xem `docs/development-progress.md`. Tóm tắt: Course Generator + Lesson Engine + **Auth (JWT/Argon2id/CSRF)** + **Alembic migration** + **Source Registry (P3.0)** + **Source Research Agent (P2.SR)** **IMPLEMENTED + TESTED**; Tutor/RAG ingestion/vector **NOT IMPLEMENTED** (thiết kế có); Mock provider **không phải AI thật**.
-
-## Tài liệu
-
-- `docs/architecture.md` — kiến trúc và luồng nghiệp vụ
-- `docs/database-design.md` — schema PostgreSQL
-- `docs/source-first-architecture.md` — Source Registry, evidence contract, lộ trình RAG P4
-- `docs/source-research-agent.md` — Source Research Agent (P2.SR), contract, bảo mật, nâng cấp RAG
-- `docs/migration-runbook.md` — runbook chuyển DB cũ sang Alembic
-- `docs/implementation-plan.md` — kế hoạch slice
-- `docs/development-progress.md` — nhật ký tiến độ + giới hạn
-- `docs/llm-provider.md` — cấu hình provider LLM, taxonomy lỗi, rollback về mock
+- [`docs/development-progress.md`](docs/development-progress.md) — Nhật ký tiến độ & bằng chứng kiểm thử đầy đủ từng phase
+- [`docs/spring-boot-python-k8s-architecture.md`](docs/spring-boot-python-k8s-architecture.md) — Kiến trúc Polyglot & Kubernetes Helm/KEDA
+- [`docs/open-library-knowledge-foundation-plan.md`](docs/open-library-knowledge-foundation-plan.md) — Thiết kế kho tri thức mở & Hybrid RAG
+- [`docs/multimodal-formulas-code-figures-plan.md`](docs/multimodal-formulas-code-figures-plan.md) — Multimodal LaTeX, Code, Interactive Plot & MinIO Figures
+- [`docs/phase11-ablation-benchmark-report.md`](docs/phase11-ablation-benchmark-report.md) — Báo cáo thực nghiệm Neuro-Symbolic ITS (`M0..M4`)
+- [`docs/phase11f-system1-jev-eval-report.md`](docs/phase11f-system1-jev-eval-report.md) — Báo cáo thực nghiệm Dual-Process System-1 Jev (`G0..G3`)
+- [`docs/llm-provider.md`](docs/llm-provider.md) — Cấu hình LLM provider & fallback
