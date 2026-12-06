@@ -1,5 +1,11 @@
 # SopiSkill — Neuro-Symbolic AI Learning Platform
 
+[![CI](https://github.com/XuanHuu2906/SopiSkill/actions/workflows/ci.yml/badge.svg)](https://github.com/XuanHuu2906/SopiSkill/actions/workflows/ci.yml)
+![Java 21](https://img.shields.io/badge/Java-21%20LTS-ED8B00?logo=openjdk&logoColor=white)
+![Spring Boot 3.4](https://img.shields.io/badge/Spring%20Boot-3.4-6DB33F?logo=springboot&logoColor=white)
+![FastAPI](https://img.shields.io/badge/Python-FastAPI-009688?logo=fastapi&logoColor=white)
+![Next.js 15](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)
+
 Nền tảng học tập cá nhân hóa ứng dụng AI: biến chủ đề bất kỳ hoặc tài liệu cá nhân (`.pdf`, `.docx`, `.epub`, `.md`, `.txt`) thành khóa học vi mô có cấu trúc (**Phỏng vấn → Đề cương → Sinh bài học → Reel giảng bài → Ôn tập Active Recall & Sopi Tutor Socratic**).
 
 > SopiSkill là dự án độc lập. Mọi phân tích sản phẩm tham khảo chỉ dùng để đối chiếu hành vi người dùng; không sao chép mã nguồn, tài sản hay prompt độc quyền.

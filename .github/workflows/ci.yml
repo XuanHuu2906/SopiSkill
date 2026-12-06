@@ -30,6 +30,90 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
+  core-api-java21:
+    name: Core API (Java 21 / Spring Boot 3.4)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core-api
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: sopiskill
+          POSTGRES_PASSWORD: sopiskill_password
+          POSTGRES_DB: sopiskill
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd "pg_isready -U sopiskill -d sopiskill"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: "maven"
+          cache-dependency-path: core-api/pom.xml
+
+      - name: Run unit, concurrency & PostgreSQL/Redis integration tests
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5439/sopiskill?currentSchema=core
+          SPRING_DATASOURCE_USERNAME: sopiskill
+          SPRING_DATASOURCE_PASSWORD: sopiskill_password
+          REDIS_HOST: 127.0.0.1
+          REDIS_PORT: "6380"
+        run: >-
+          chmod +x mvnw && ./mvnw -B test
+          -Dtest="*BriefScopingTest,*ChoicesTest,*ProjectorTest,*SchedulerTest,*MasteryServiceTest,*MemoryServiceTest,CoreApiIntegrationTest,Phase5MultiPodTutorTest,Phase6GamificationTest,Phase7SecurityAndOnboardingTest"
+
+      - name: Compile full test suite & package Spring Boot JAR
+        run: ./mvnw -B test-compile package -DskipTests
+
+  ai-engine-tests:
+    name: AI Engine (FastAPI / RAG / Agents)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-engine
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ai-engine/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest & Bandit security scan
+        env:
+          LLM_PROVIDER: mock
+          SYSTEM_ONE_PROVIDER: mock
+          TTS_PROVIDER: mock
+          EMBEDDING_PROVIDER: hashing
+        run: |
+          python -m pytest -q -k "not test_live_"
+          python -m bandit -r app scripts -q
+
   backend-tests:
     name: Backend tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest

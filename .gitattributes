@@ -1,0 +1,8 @@
+* text=auto eol=lf
+
+# Exclude legacy pre-polyglot monolith and documentation from GitHub Linguist language bar
+backend/** linguist-vendored
+docs/** linguist-documentation
+plans/** linguist-documentation
+contracts/** linguist-documentation
+*.md linguist-documentation
